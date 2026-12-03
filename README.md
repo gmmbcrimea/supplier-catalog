@@ -14,7 +14,10 @@
 
 ```powershell
 dotnet publish -c Release -o bin/release-package
-tar -a -cf SupplierCatalog-Windows-x64.zip -C bin/release-package .
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+[IO.Compression.ZipFile]::CreateFromDirectory(
+    (Resolve-Path bin/release-package).Path,
+    (Join-Path $PWD 'SupplierCatalog-Windows-x64.zip'))
 ```
 
 Создайте стабильный выпуск GitHub с тегом вида `v1.1.1` и приложите архив с указанным именем. Тег должен совпадать с версией проекта. Приложение проверяет размер архива и SHA-256, опубликованные GitHub.
