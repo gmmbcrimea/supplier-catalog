@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
-    <Version>1.1.6</Version>
+    <Version>1.1.7</Version>
     <TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <PlatformTarget>x64</PlatformTarget>
@@ -11,7 +11,8 @@
     <ApplicationIcon>Assets\Catalog.ico</ApplicationIcon>
     <WindowsPackageType>None</WindowsPackageType>
     <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
-    <SelfContained>true</SelfContained>
+    <SelfContained>false</SelfContained>
+    <RollForward>Major</RollForward>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
   </PropertyGroup>
@@ -26,6 +27,20 @@
   </ItemGroup>
   <ItemGroup>
     <None Update="Assets\Catalog.ico" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <None Update="README.md" CopyToPublishDirectory="PreserveNewest" />
     <Content Update="Assets\Catalog.png;Assets\Excel.png" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
+  <Target Name="OmitPublishSymbols" AfterTargets="ComputeFilesToPublish">
+    <ItemGroup>
+      <ResolvedFileToPublish Remove="@(ResolvedFileToPublish)" Condition="'%(ResolvedFileToPublish.Extension)' == '.pdb'" />
+    </ItemGroup>
+  </Target>
+  <Target Name="WriteUpdateFileManifest" AfterTargets="Publish">
+    <ItemGroup>
+      <CatalogPublishedFile Include="$(PublishDir)**\*" Exclude="$(PublishDir)SupplierCatalog.files" />
+    </ItemGroup>
+    <WriteLinesToFile File="$(PublishDir)SupplierCatalog.files"
+                      Lines="@(CatalogPublishedFile->'%(RecursiveDir)%(Filename)%(Extension)')"
+                      Overwrite="true" Encoding="UTF-8" />
+  </Target>
 </Project>

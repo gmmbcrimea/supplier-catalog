@@ -22,6 +22,7 @@ internal static class GitHubUpdates
 
     public static bool TryStartReadyVersion()
     {
+        if (Environment.GetEnvironmentVariable(FolderUpdate.SkipUpdateVariable) == "1") return false;
         try
         {
             var ready = FindReadyVersion();
@@ -31,6 +32,10 @@ internal static class GitHubUpdates
                 WorkingDirectory = ready,
                 UseShellExecute = false
             };
+            if (!File.Exists(Path.Combine(ready, FolderUpdate.ManifestName))) return false;
+            start.ArgumentList.Add("--apply-staged-update");
+            start.ArgumentList.Add(AppContext.BaseDirectory);
+            start.ArgumentList.Add(Environment.ProcessId.ToString(System.Globalization.CultureInfo.InvariantCulture));
             foreach (var argument in Environment.GetCommandLineArgs().Skip(1)) start.ArgumentList.Add(argument);
             using var next = Process.Start(start);
             return next is not null;

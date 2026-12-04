@@ -20,8 +20,11 @@ internal sealed partial class CatalogWindow : Window
     private readonly StackPanel actions = new() { Spacing = 12 };
     private readonly TextBlock status = new() { TextWrapping = TextWrapping.Wrap };
     private readonly List<Product> products = [];
+    private readonly Dictionary<Product, Border> priceCards = [];
     private readonly Button save;
     private readonly Button manual;
+    private readonly Button cancelPrice;
+    private readonly Grid statusRow;
     private (Product Product, Border Panel)? manualDraft;
     private (Product Product, Border Panel, string Input)? webDraft;
     private readonly Button browserButton;
@@ -124,7 +127,11 @@ internal sealed partial class CatalogWindow : Window
         AddTourStep(manual, "Ручной ввод", "Создайте пустую карточку без сайта или прайса. Если товар уже загружен, кнопка переведёт курсор в его поля.");
         page.Children.Add(actions);
         page.Children.Add(lockWarning);
-        page.Children.Add(status);
+        cancelPrice = Button("Отмена", CancelPriceImport);
+        ToolTipService.SetToolTip(cancelPrice, "Удалить все несохранённые карточки из прайсов");
+        status.VerticalAlignment = VerticalAlignment.Center;
+        statusRow = CommandRow(0, status, cancelPrice);
+        page.Children.Add(statusRow);
         page.Children.Add(cards);
         scroll.Content = page;
         Grid.SetRow(scroll, 2);
@@ -297,6 +304,8 @@ internal sealed partial class CatalogWindow : Window
         url.IsEnabled = !busy;
         browserButton.IsEnabled = !busy && Importers.WebUri(url.Text.Trim()) is not null;
         save.IsEnabled = !busy && linkLoad is null && products.Count > 0;
+        cancelPrice.IsEnabled = !busy;
+        UpdateStatusRow();
         cards.Visibility = products.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
     }
 
@@ -304,6 +313,26 @@ internal sealed partial class CatalogWindow : Window
     {
         status.Text = severity == InfoBarSeverity.Error ? "Ошибка. " + message : message;
         status.Visibility = string.IsNullOrEmpty(status.Text) ? Visibility.Collapsed : Visibility.Visible;
+        UpdateStatusRow();
+    }
+
+    private void UpdateStatusRow()
+    {
+        cancelPrice.Visibility = priceCards.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        statusRow.Visibility = status.Visibility == Visibility.Visible || priceCards.Count > 0
+            ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private Task CancelPriceImport()
+    {
+        var count = priceCards.Count;
+        if (count == 0) return Task.CompletedTask;
+        products.RemoveAll(priceCards.ContainsKey);
+        foreach (var panel in priceCards.Values) cards.Children.Remove(panel);
+        priceCards.Clear();
+        MarkFilled(url, webDraft?.Input == url.Text.Trim());
+        Show($"Карточки из прайсов удалены: {count}.");
+        return Task.CompletedTask;
     }
 
     private void Refresh(string? selected = null)
@@ -499,7 +528,7 @@ internal sealed partial class CatalogWindow : Window
     {
         Show("Читаю прайс…");
         var imported = await Task.Run(() => paths.SelectMany(Importers.FromFile).ToList());
-        foreach (var product in imported) AddCard(product, imported: true);
+        foreach (var product in imported) priceCards.Add(product, AddCard(product, imported: true));
         Show(imported.Count == 0 ? "Товарные строки не найдены. Проверьте заголовки таблицы или добавьте товар вручную."
             : $"Найдено строк: {imported.Count}. Проверьте карточки перед записью.",
             imported.Count == 0 ? InfoBarSeverity.Warning : InfoBarSeverity.Informational);
@@ -564,6 +593,7 @@ internal sealed partial class CatalogWindow : Window
     private void RemoveCard(Product product, Border panel)
     {
         products.Remove(product);
+        priceCards.Remove(product);
         if (manualDraft?.Product == product) manualDraft = null;
         if (webDraft?.Product == product) webDraft = null;
         cards.Children.Remove(panel);
@@ -626,6 +656,7 @@ internal sealed partial class CatalogWindow : Window
             var missing = await catalog.Append(name, snapshot);
             cards.Children.Clear();
             products.Clear();
+            priceCards.Clear();
             manualDraft = null;
             webDraft = null;
             url.Text = "";
