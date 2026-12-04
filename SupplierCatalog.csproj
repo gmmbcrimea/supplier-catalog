@@ -1,16 +1,19 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
-    <Version>1.1.8</Version>
+    <Version>1.1.9</Version>
     <TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <PlatformTarget>x64</PlatformTarget>
+    <PlaywrightPlatform>win-x64</PlaywrightPlatform>
     <UseWinUI>true</UseWinUI>
     <CatalogWindowsSdkVersion Condition="'$(CatalogWindowsSdkVersion)' == ''">1.8.260921001</CatalogWindowsSdkVersion>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>Assets\Catalog.ico</ApplicationIcon>
     <WindowsPackageType>None</WindowsPackageType>
-    <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
+    <WindowsAppSDKSelfContained>false</WindowsAppSDKSelfContained>
+    <WindowsAppSDKBootstrapAutoInitializeOptions_OnNoMatch_ShowUI>true</WindowsAppSDKBootstrapAutoInitializeOptions_OnNoMatch_ShowUI>
+    <SatelliteResourceLanguages>ru;ru-RU;en;en-US</SatelliteResourceLanguages>
     <SelfContained>false</SelfContained>
     <RollForward>Major</RollForward>
     <ImplicitUsings>enable</ImplicitUsings>
@@ -20,6 +23,7 @@
     <PackageReference Include="Microsoft.WindowsAppSDK" Version="$(CatalogWindowsSdkVersion)" />
     <PackageReference Include="ClosedXML" Version="0.105.1" />
     <PackageReference Include="HtmlAgilityPack" Version="1.12.4" />
+    <PackageReference Include="Microsoft.Playwright" Version="1.65.2" />
     <PackageReference Include="PdfPig" Version="0.1.13" />
     <PackageReference Include="ExcelDataReader" Version="3.8.0" />
     <PackageReference Include="SkiaSharp" Version="3.119.4" />
@@ -35,12 +39,32 @@
       <ResolvedFileToPublish Remove="@(ResolvedFileToPublish)" Condition="'%(ResolvedFileToPublish.Extension)' == '.pdb'" />
     </ItemGroup>
   </Target>
-  <Target Name="WriteUpdateFileManifest" AfterTargets="Publish">
+  <Target Name="OrganizePublishFiles" AfterTargets="ComputeFilesToPublish" DependsOnTargets="OmitPublishSymbols">
+    <ItemGroup>
+      <ResolvedFileToPublish Remove="@(ResolvedFileToPublish)"
+          Condition="'%(ResolvedFileToPublish.RelativePath)' == 'playwright.ps1' or '%(ResolvedFileToPublish.RelativePath)' == '.playwright\node\win32_x64\node.exe'" />
+      <ResolvedFileToPublish Update="@(ResolvedFileToPublish)"
+          Condition="'%(ResolvedFileToPublish.RelativePath)' != 'SupplierCatalog.exe' and '%(ResolvedFileToPublish.RelativePath)' != 'README.md'">
+        <RelativePath>.app\%(ResolvedFileToPublish.RelativePath)</RelativePath>
+      </ResolvedFileToPublish>
+    </ItemGroup>
+  </Target>
+  <Target Name="WriteUpdateFileManifest" AfterTargets="Publish" DependsOnTargets="_GetAppHostPaths">
+    <!-- The root apphost runs the assembly in place so the executable and taskbar shortcut keep the same path. -->
+    <CreateAppHost AppHostSourcePath="$(AppHostSourcePath)"
+                   AppHostDestinationPath="$(PublishDir)SupplierCatalog.exe"
+                   AppBinaryName=".app\SupplierCatalog.dll"
+                   IntermediateAssembly="$(PublishDir).app\SupplierCatalog.dll"
+                   WindowsGraphicalUserInterface="true" />
+    <!-- Releases through 1.1.8 verify the version using an assembly at the root before handing off the update. -->
+    <Copy SourceFiles="$(PublishDir).app\SupplierCatalog.dll" DestinationFiles="$(PublishDir)SupplierCatalog.dll" />
     <ItemGroup>
       <CatalogPublishedFile Include="$(PublishDir)**\*" Exclude="$(PublishDir)SupplierCatalog.files" />
     </ItemGroup>
     <WriteLinesToFile File="$(PublishDir)SupplierCatalog.files"
                       Lines="@(CatalogPublishedFile->'%(RecursiveDir)%(Filename)%(Extension)')"
                       Overwrite="true" Encoding="UTF-8" />
+    <Exec Condition="$([MSBuild]::IsOSPlatform('Windows'))"
+          Command="attrib +h &quot;$(PublishDir).app&quot; &amp; attrib +h &quot;$(PublishDir)SupplierCatalog.dll&quot; &amp; attrib +h &quot;$(PublishDir)SupplierCatalog.files&quot;" />
   </Target>
 </Project>

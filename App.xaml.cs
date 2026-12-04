@@ -38,6 +38,7 @@ public partial class App : Application
             Exit();
             return;
         }
+        InstallationLayout.HideSupportFiles(InstallationLayout.Root);
         if (GitHubUpdates.TryStartReadyVersion())
         {
             runningInstance.Dispose();

@@ -14,10 +14,11 @@ internal sealed class Product
     public string Price { get; set; } = "";
     public string Photo { get; set; } = "";
     public byte[]? Picture { get; set; }
+    internal string ImportNotice { get; set; } = "";
     public Product Copy() => (Product)MemberwiseClone();
 }
 
-internal sealed class Catalog
+internal sealed partial class Catalog
 {
     private const string SpecificationsHeader = "Технические характеристики";
     private const string PhotoLinkHeader = "Ссылка на фото";
@@ -300,16 +301,23 @@ internal sealed class Catalog
 
     private static void WritePrice(IXLWorksheet sheet, int row, string text)
     {
-        var match = System.Text.RegularExpressions.Regex.Match(text.Trim(),
-            @"^([+-]?\d[\d \u00a0\u202f]*(?:[.,]\d+)?)\s*(₽|€|\$|[A-Za-z]{3}|руб\.?)?$");
-        if (match.Success && decimal.TryParse(
-            string.Concat(match.Groups[1].Value.Where(c => !char.IsWhiteSpace(c))).Replace(',', '.'),
-            NumberStyles.AllowDecimalPoint | NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var value))
+        if (TryParsePrice(text, out var value, out var currency))
         {
             sheet.Cell(row, 6).Value = value;
-            sheet.Cell(row, 7).Value = match.Groups[2].Value;
+            sheet.Cell(row, 7).Value = currency;
         }
         else Put(sheet.Cell(row, 6), text);
+    }
+
+    private static bool TryParsePrice(string text, out decimal value, out string currency)
+    {
+        var match = System.Text.RegularExpressions.Regex.Match(text.Trim(),
+            @"^([+-]?\d[\d \u00a0\u202f]*(?:[.,]\d+)?)\s*(₽|€|\$|[A-Za-z]{3}|руб\.?)?$");
+        currency = match.Groups[2].Value;
+        value = 0;
+        return match.Success && decimal.TryParse(
+            string.Concat(match.Groups[1].Value.Where(c => !char.IsWhiteSpace(c))).Replace(',', '.'),
+            NumberStyles.AllowDecimalPoint | NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out value);
     }
 
     private void Save(XLWorkbook book)

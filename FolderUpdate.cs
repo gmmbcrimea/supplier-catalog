@@ -10,12 +10,11 @@ internal static class FolderUpdate
     internal const string ManifestName = "SupplierCatalog.files";
     internal const string SkipUpdateVariable = "SUPPLIER_CATALOG_SKIP_READY_ONCE";
     private const string Executable = "SupplierCatalog.exe";
-    private const string AppAssembly = "SupplierCatalog.dll";
 
     public static async Task ApplyAndRelaunchAsync(string[] arguments)
     {
         var target = Path.GetFullPath(arguments[2]);
-        var source = Path.GetFullPath(AppContext.BaseDirectory);
+        var source = InstallationLayout.Root;
         if (string.Equals(Path.TrimEndingDirectorySeparator(source), Path.TrimEndingDirectorySeparator(target),
             StringComparison.OrdinalIgnoreCase) || !File.Exists(Path.Combine(source, ".ready")) ||
             !int.TryParse(arguments[3], out var launcherId) || !File.Exists(Path.Combine(target, Executable)))
@@ -61,12 +60,13 @@ internal static class FolderUpdate
 
     private static bool ReplaceManagedFiles(string source, string target)
     {
-        var current = AssemblyName.GetAssemblyName(Path.Combine(target, AppAssembly)).Version!;
-        var incoming = AssemblyName.GetAssemblyName(Path.Combine(source, AppAssembly)).Version!;
+        var current = AssemblyName.GetAssemblyName(InstallationLayout.AssemblyPath(target)).Version!;
+        var incomingAssembly = InstallationLayout.AssemblyPath(source);
+        var incoming = AssemblyName.GetAssemblyName(incomingAssembly).Version!;
         if (incoming <= current) return true;
 
         var next = ReadManifest(source);
-        if (!next.Contains(Executable) || !next.Contains(AppAssembly))
+        if (!next.Contains(Executable) || !next.Contains(Path.GetRelativePath(source, incomingAssembly)))
             throw new InvalidDataException("Состав обновления неполный.");
         if (next.Any(file => !File.Exists(Inside(source, file))))
             throw new InvalidDataException("В обновлении отсутствуют файлы из списка.");
@@ -102,6 +102,8 @@ internal static class FolderUpdate
                 CopyAtomically(Inside(source, file), Inside(target, file));
                 changed.Add(file);
             }
+            PruneObsoleteDirectories(target, obsolete);
+            InstallationLayout.HideSupportFiles(target);
             return true;
         }
         catch
@@ -128,6 +130,26 @@ internal static class FolderUpdate
             if (!keepBackup)
                 try { backup.Delete(recursive: true); }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Debug.WriteLine(ex); }
+        }
+    }
+
+    private static void PruneObsoleteDirectories(string root, IEnumerable<string> obsolete)
+    {
+        var directories = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var file in obsolete)
+            for (var directory = Path.GetDirectoryName(file); !string.IsNullOrEmpty(directory);
+                directory = Path.GetDirectoryName(directory))
+                directories.Add(directory);
+
+        foreach (var relative in directories.OrderByDescending(directory => directory.Length))
+        {
+            var path = Inside(root, relative);
+            try
+            {
+                if (Directory.Exists(path) && !File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint) &&
+                    !Directory.EnumerateFileSystemEntries(path).Any()) Directory.Delete(path);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Debug.WriteLine(ex); }
         }
     }
 
@@ -161,10 +183,26 @@ internal static class FolderUpdate
     {
         Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
         var temporary = destination + "." + Guid.NewGuid().ToString("N") + ".update";
+        FileAttributes? originalAttributes = null;
         try
         {
             File.Copy(source, temporary);
+            if (File.Exists(destination))
+            {
+                var attributes = File.GetAttributes(destination);
+                if (attributes.HasFlag(FileAttributes.Hidden))
+                {
+                    File.SetAttributes(destination, attributes & ~FileAttributes.Hidden);
+                    originalAttributes = attributes;
+                }
+            }
             File.Move(temporary, destination, true);
+        }
+        catch
+        {
+            if (originalAttributes is { } attributes && File.Exists(destination))
+                File.SetAttributes(destination, attributes);
+            throw;
         }
         finally { File.Delete(temporary); }
     }

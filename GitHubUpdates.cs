@@ -13,7 +13,6 @@ internal static class GitHubUpdates
     private const string Repository = "gmmbcrimea/supplier-catalog";
     private const string AssetName = "SupplierCatalog-Windows-x64.zip";
     private const string Executable = "SupplierCatalog.exe";
-    private const string AssemblyFile = "SupplierCatalog.dll";
     private const string Ready = ".ready";
     private const long MaximumArchiveBytes = 512L * 1024 * 1024;
     private static readonly Version Current = typeof(GitHubUpdates).Assembly.GetName().Version!;
@@ -34,7 +33,7 @@ internal static class GitHubUpdates
             };
             if (!File.Exists(Path.Combine(ready, FolderUpdate.ManifestName))) return false;
             start.ArgumentList.Add("--apply-staged-update");
-            start.ArgumentList.Add(AppContext.BaseDirectory);
+            start.ArgumentList.Add(InstallationLayout.Root);
             start.ArgumentList.Add(Environment.ProcessId.ToString(System.Globalization.CultureInfo.InvariantCulture));
             foreach (var argument in Environment.GetCommandLineArgs().Skip(1)) start.ArgumentList.Add(argument);
             using var next = Process.Start(start);
@@ -145,9 +144,9 @@ internal static class GitHubUpdates
             return await Task.Run(() =>
             {
                 ZipFile.ExtractToDirectory(archive, extracted);
-                if (!File.Exists(Path.Combine(extracted, Executable)) ||
-                    !File.Exists(Path.Combine(extracted, AssemblyFile)) ||
-                    AssemblyName.GetAssemblyName(Path.Combine(extracted, AssemblyFile)).Version != version) return false;
+                var assembly = InstallationLayout.AssemblyPath(extracted);
+                if (!File.Exists(Path.Combine(extracted, Executable)) || !File.Exists(assembly) ||
+                    AssemblyName.GetAssemblyName(assembly).Version != version) return false;
                 File.WriteAllText(Path.Combine(extracted, Ready), version.ToString(3));
                 try { Directory.Move(extracted, destination); }
                 catch (IOException) when (File.Exists(Path.Combine(destination, Ready))) { }

@@ -60,11 +60,39 @@ internal static partial class Importers
         return png?.ToArray();
     }
 
-    public static Task<Product> FromWeb(string input, CancellationToken cancellationToken = default,
-        Action<string>? report = null) => FromWeb(Http, input, cancellationToken, report);
+    public static async Task<Product> FromWeb(string input, CancellationToken cancellationToken = default,
+        Action<string>? report = null, bool priceOnly = false)
+    {
+        Product? initial = null;
+        var executableScript = false;
+        try
+        {
+            initial = await FromWeb(Http, input, cancellationToken, report,
+                html => executableScript = Regex.IsMatch(html,
+                    """<script\b[^>]*\bsrc\s*=|<script(?:\s+type\s*=\s*['"](?:module|text/javascript)['"])?\s*>""",
+                    RegexOptions.IgnoreCase));
+        }
+        catch (IncompleteProductPageException) when (executableScript) { }
+
+        if (initial is not null && (!executableScript || !NeedsBrowserDetails(initial, priceOnly))) return initial;
+        report?.Invoke(BrowserLoadingMessage);
+        try
+        {
+            return await FromBrowser(WebUri(input)!, input, initial, priceOnly, cancellationToken);
+        }
+        catch (BrowserProductException ex) when (initial is not null)
+        {
+            initial.ImportNotice = ex.Message;
+            return initial;
+        }
+    }
+
+    private const string IncompleteProductPageMessage =
+        "Сайт вернул промежуточную страницу. Откройте товар через глобус и дождитесь загрузки карточки.";
+    private sealed class IncompleteProductPageException() : InvalidOperationException(IncompleteProductPageMessage);
 
     internal static async Task<Product> FromWeb(HttpClient client, string input, CancellationToken cancellationToken,
-        Action<string>? report = null)
+        Action<string>? report = null, Action<string>? inspectHtml = null)
     {
         var address = WebUri(input) ?? throw new ArgumentException("Введите полный адрес товара, начинающийся с https:// или http://.");
         var host = address.IdnHost;
@@ -88,7 +116,7 @@ internal static partial class Importers
 
             using var response = await client.GetAsync(address, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
             if (response.StatusCode != HttpStatusCode.ServiceUnavailable)
-                return await ReadProduct(response, address, input, cancellationToken);
+                return await ReadProduct(response, address, input, cancellationToken, inspectHtml);
 
             var now = DateTimeOffset.UtcNow;
             var retryAfter = response.Headers.RetryAfter;
@@ -106,7 +134,7 @@ internal static partial class Importers
     }
 
     private static async Task<Product> ReadProduct(HttpResponseMessage response, Uri address, string input,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, Action<string>? inspectHtml)
     {
         if (response.StatusCode is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
             throw new InvalidOperationException($"Сайт отказал в прямой загрузке (HTTP {(int)response.StatusCode}). Откройте страницу через глобус и извлеките данные, если сайт предоставит доступ.");
@@ -115,7 +143,9 @@ internal static partial class Importers
         if (response.Content.Headers.ContentLength > 12_000_000)
             throw new InvalidOperationException("Страница слишком большая. Попробуйте открыть её в браузере.");
         await response.Content.LoadIntoBufferAsync(12_000_000).WaitAsync(TimeSpan.FromSeconds(25), cancellationToken);
-        return ParseHtml(await response.Content.ReadAsStringAsync(cancellationToken), response.RequestMessage?.RequestUri ?? address, input);
+        var html = await response.Content.ReadAsStringAsync(cancellationToken);
+        inspectHtml?.Invoke(html);
+        return ParseHtml(html, response.RequestMessage?.RequestUri ?? address, input);
     }
 
     internal static Product ParseHtml(string html, Uri address, string original)
@@ -136,7 +166,9 @@ internal static partial class Importers
         }
 
         Product? product = null;
+        var productMarkup = false;
         var manufacturerPartNumber = "";
+        var unavailableWithoutPrice = false;
         foreach (var script in doc.DocumentNode.Descendants("script").Where(n =>
             n.GetAttributeValue("type", "").Equals("application/ld+json", StringComparison.OrdinalIgnoreCase)))
         {
@@ -146,16 +178,26 @@ internal static partial class Importers
                 foreach (var entry in Walk(data.RootElement))
                 {
                     if (!IsProduct(entry)) continue;
+                    productMarkup = true;
                     var offer = Get(entry, "offers");
                     if (offer.ValueKind == JsonValueKind.Array) offer = offer.EnumerateArray().FirstOrDefault();
                     var price = First(Value(Get(offer, "price")), Value(Get(offer, "lowPrice")));
                     var currency = Value(Get(offer, "priceCurrency"));
+                    unavailableWithoutPrice = Value(Get(offer, "availability")).EndsWith("OutOfStock",
+                        StringComparison.OrdinalIgnoreCase) && IsZeroPrice(price);
+                    if (unavailableWithoutPrice) price = "";
                     product = new Product
                     {
                         Name = Clean(Value(Get(entry, "name"))),
                         Article = Clean(Value(Get(entry, "sku"))),
                         Description = Clean(Value(Get(entry, "description"))),
-                        Specifications = StructuredSpecifications(Get(entry, "additionalProperty")),
+                        Specifications = string.Join("\n", new[]
+                        {
+                            StructuredSpecifications(Get(entry, "additionalProperty")),
+                            Specification("Цвет", Value(Get(entry, "color")), ""),
+                            Specification("Материал", Value(Get(entry, "material")), ""),
+                            Specification("Размер", Value(Get(entry, "size")), "")
+                        }.Where(spec => spec.Length > 0)),
                         Price = (price + " " + (price.Length > 0 ? currency : "")).Trim(),
                         Photo = ImageValue(Get(entry, "image"))
                     };
@@ -169,8 +211,10 @@ internal static partial class Importers
 
         product ??= new Product();
         product.Link = original;
-        product.Name = First(product.Name, Meta("og:title", "twitter:title"),
-            Clean(doc.DocumentNode.SelectSingleNode("//h1")?.InnerText ?? ""),
+        var heading = doc.DocumentNode.Descendants("h1").FirstOrDefault(node =>
+            !node.Ancestors().Any(parent => parent.Name is "header" or "nav" or "footer"));
+        product.Name = First(product.Name, Clean(heading?.InnerText ?? ""), Meta("name"),
+            Meta("og:title", "twitter:title"),
             Clean(doc.DocumentNode.SelectSingleNode("//title")?.InnerText ?? ""));
         var visibleDescription = doc.DocumentNode.SelectNodes("//*[@itemprop='description' and not(self::meta)]")?
             .Select(node => Clean(node.InnerText)).FirstOrDefault(value => value.Length > 0) ?? "";
@@ -192,26 +236,105 @@ internal static partial class Importers
             var cells = row.SelectNodes("./div");
             return cells is { Count: 2 } ? Specification(cells[0].InnerText.Trim().TrimEnd('?'), cells[1].InnerText, "") : "";
         }) ?? [];
+        var siteSpecifications = SiteSpecifications(doc, address, product).ToArray();
+        var visibleSpecifications = siteSpecifications.Any(value => value.Length > 0)
+            ? siteSpecifications : VisibleSpecifications(doc);
         product.Specifications = string.Join("\n", product.Specifications.Split('\n').Concat(microdata).Concat(parameters)
-            .Concat(SiteSpecifications(doc, address, product))
-            .Where(value => value.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase));
+            .Concat(visibleSpecifications).Where(value => value.Length > 0)
+            .Distinct(StringComparer.OrdinalIgnoreCase));
         var articleProperty = doc.DocumentNode.SelectSingleNode("//*[@itemprop='sku' and not(self::meta)]");
         product.Article = First(product.Article, Meta("sku"), Clean(articleProperty?.InnerText ?? ""),
             ArticleFromSpecifications(product.Specifications), manufacturerPartNumber, Meta("mpn"));
         var priceText = Meta("product:price:amount", "og:price:amount", "price");
-        if (priceText.Length > 0)
+        if (priceText.Length > 0 && !(unavailableWithoutPrice && IsZeroPrice(priceText)))
             product.Price = First(product.Price, (priceText + " " + Meta("product:price:currency", "og:price:currency", "priceCurrency")).Trim());
         var imageNode = doc.DocumentNode.SelectSingleNode("//img[@itemprop='image']") ??
             (IsSite(address, "pollet.ru") ? doc.DocumentNode.SelectSingleNode("//img[@id='mainImage']") : null);
+        ApplyStoreFields(doc, address, product, ref imageNode);
         var photo = First(product.Photo, Meta("og:image", "twitter:image", "image"),
             imageNode?.GetAttributeValue("data-src", "") ?? "", imageNode?.GetAttributeValue("src", "") ?? "");
         product.Photo = photo.Length > 0 && Uri.TryCreate(address, HtmlEntity.DeEntitize(photo), out var resolved)
             ? WebUri(resolved.AbsoluteUri)?.AbsoluteUri ?? "" : "";
+        var hasProductDetails = productMarkup || Meta("og:type").StartsWith("product", StringComparison.OrdinalIgnoreCase) ||
+            doc.DocumentNode.SelectSingleNode("//*[@itemscope and contains(@itemtype,'schema.org/Product')]") is not null ||
+            product.Specifications.Length > 0 || product.Article.Length > 0 || product.Price.Length > 0;
+        var siteName = Meta("og:site_name");
+        if (Matches(product.Name, @"^(?:загрузка|loading|just a moment|access denied|доступ запрещ[её]н)[.\s…!]*$") ||
+            (IsSite(address, "letu.ru") && Matches(product.Name, @"^(?:л[’'\s-]*[эе]туаль|l[’'\s-]*[eé]toile)$")) ||
+            (!hasProductDetails && (heading is null || product.Name.Equals(siteName, StringComparison.OrdinalIgnoreCase))))
+            throw new IncompleteProductPageException();
         return product;
     }
 
     private static IEnumerable<string> SiteSpecifications(HtmlDocument doc, Uri address, Product product)
     {
+        if (IsSite(address, "garmin.com"))
+            return GarminSpecifications(doc, product);
+        if (IsSite(address, "mosigra.ru") || IsSite(address, "hobbygames.ru"))
+            return BoardGameSpecifications(doc);
+        if (IsSite(address, "trial-sport.ru"))
+        {
+            var rows = doc.DocumentNode.SelectNodes("//*[contains(@class,'InfoTabs_table__')]/*");
+            return rows?.Select(row =>
+            {
+                var (name, value) = ReadParameter(row);
+                return Specification(name, value, "");
+            }) ?? [];
+        }
+        if (IsSite(address, "eapteka.ru"))
+        {
+            var section = doc.DocumentNode.SelectSingleNode("//*[@data-action='article']/ancestor::div[p][1]");
+            return section?.SelectNodes("./p")?.Select(row =>
+            {
+                var text = Clean(row.InnerText);
+                var colon = text.IndexOf(':');
+                return colon > 0 && Matches(text[..colon], @"^(?:производитель|действующее вещество|срок годности)$")
+                    ? Specification(text[..colon], text[(colon + 1)..], "") : "";
+            }) ?? [];
+        }
+        if (IsSite(address, "bethowen.ru"))
+        {
+            var values = doc.DocumentNode.SelectNodes(
+                "//*[contains(concat(' ',normalize-space(@class),' '),' props-link ')]");
+            return values?.Select(value =>
+            {
+                var name = Clean(value.ParentNode.SelectSingleNode(".//*[@itemprop='name']")?.InnerText ?? "");
+                return name == "Бренд привязка" ? "" : Specification(name, value.InnerText, "");
+            }) ?? [];
+        }
+        if (IsSite(address, "komtek.net.ru"))
+        {
+            const string label = "./*[contains(concat(' ',normalize-space(@class),' '),' ty-product-feature__label ')]";
+            var stockRows = doc.DocumentNode.SelectNodes(
+                "//*[contains(concat(' ',normalize-space(@class),' '),' ty-product-feature__stock ')]")?.ToArray() ?? [];
+            var stockLabels = stockRows.Select(row => Clean(row.SelectSingleNode(label)?.InnerText ?? "").TrimEnd(':'))
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var rows = doc.GetElementbyId("content_features")?.SelectNodes(
+                ".//*[contains(concat(' ',normalize-space(@class),' '),' ty-product-feature ')]");
+            var features = rows?.Select(row =>
+            {
+                var name = Clean(row.SelectSingleNode(label)?.InnerText ?? "").TrimEnd(':');
+                var value = row.SelectSingleNode(
+                    "./*[contains(concat(' ',normalize-space(@class),' '),' ty-product-feature__value ')]");
+                return stockLabels.Contains(name) ? "" : Specification(name, value?.InnerText ?? "", "");
+            }) ?? [];
+            var warranty = stockRows.Where(row =>
+                Clean(row.SelectSingleNode(label)?.InnerText ?? "").TrimEnd(':')
+                    .Equals("Срок гарантии", StringComparison.OrdinalIgnoreCase))
+                .Select(row => Specification("Срок гарантии",
+                    row.SelectSingleNode(label + "/following-sibling::*[1]")?.InnerText ?? "", ""));
+            return features.Concat(warranty);
+        }
+        if (IsSite(address, "safe.ru"))
+        {
+            var rows = doc.DocumentNode.SelectNodes(
+                "//*[contains(concat(' ',normalize-space(@class),' '),' card__characteristics ')]//table//tr");
+            return rows?.Select(row =>
+            {
+                var cells = row.SelectNodes("./th | ./td");
+                return cells is { Count: 2 } ? Specification(cells[0].InnerText, cells[1].InnerText, "") : "";
+            }) ?? [];
+        }
         if (IsSite(address, "pollet.ru"))
         {
             var rows = doc.DocumentNode.SelectNodes("//*[contains(concat(' ',normalize-space(@class),' '),' info__list ')]" +

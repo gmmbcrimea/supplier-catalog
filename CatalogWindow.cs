@@ -79,6 +79,7 @@ internal sealed partial class CatalogWindow : Window
         Grid.SetRow(updateBanner, 1);
         root.Children.Add(updateBanner);
         updateBanner.SizeChanged += (_, _) => QueueResize();
+        var refreshPrices = IconButton("Обновить цены", RefreshPrices, new FontIcon { Glyph = "\uE72C", FontSize = 17 });
         var addSupplier = IconButton("Добавить поставщика", AddSupplier, new FontIcon { Glyph = "\uE710", FontSize = 17 });
         var openExcel = IconButton("Открыть Excel", OpenBook, new Image
         {
@@ -86,7 +87,7 @@ internal sealed partial class CatalogWindow : Window
             Source = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(new Uri(Path.Combine(assets, "Excel.png")))
         });
         var settings = IconButton("Настройки", ShowSettings, new FontIcon { Glyph = "\uE713", FontSize = 17 });
-        actions.Children.Add(CommandRow(1, addSupplier, supplier, openExcel, settings));
+        actions.Children.Add(CommandRow(2, refreshPrices, addSupplier, supplier, openExcel, settings));
         browserButton = IconButton("Открыть в браузере", LoadWithBrowser, new FontIcon { Glyph = "\uE774", FontSize = 17 });
         var import = IconButton("Импортировать прайс", LoadPrice, ImportIcon());
         browserButton.VerticalAlignment = import.VerticalAlignment = VerticalAlignment.Bottom;
@@ -125,6 +126,7 @@ internal sealed partial class CatalogWindow : Window
         AddTourStep(import, "Импорт из файла", "Откройте прайс Word, Excel или PDF. Можно также перетащить файл из Проводника прямо в окно.");
         AddTourStep(save, "Запись товара", "Сверьте название, цену и характеристики. Нажмите «Добавить в базу», чтобы сохранить карточку в Excel.");
         AddTourStep(manual, "Ручной ввод", "Создайте пустую карточку без сайта или прайса. Если товар уже загружен, кнопка переведёт курсор в его поля.");
+        AddTourStep(refreshPrices, "Обновление цен", "Приложение проверит цены по сохранённым ссылкам на всех листах поставщиков.");
         page.Children.Add(actions);
         page.Children.Add(lockWarning);
         cancelPrice = Button("Отмена", CancelPriceImport);
@@ -161,7 +163,7 @@ internal sealed partial class CatalogWindow : Window
         SetTitleBar(titleBar);
         url.TextChanged += (_, _) => QueueLinkLoad();
         supplier.SelectionChanged += (_, _) => QueueLinkLoad();
-        Closed += (_, _) => { linkLoad?.Cancel(); resizeTimer?.Stop(); ambient.Dispose(); StopWorkbookMonitor(); };
+        Closed += (_, _) => { linkLoad?.Cancel(); priceRefresh?.Cancel(); resizeTimer?.Stop(); ambient.Dispose(); StopWorkbookMonitor(); };
         root.Loaded += (_, _) =>
         {
             QueueResize();
@@ -365,7 +367,7 @@ internal sealed partial class CatalogWindow : Window
     private void QueueLinkLoad()
     {
         if (url.Text.Length > 0) DismissSaved();
-        if (linkLoad is not null && (status.Text == "Загружаю страницу…" ||
+        if (linkLoad is not null && (status.Text == "Загружаю страницу…" || status.Text == Importers.BrowserLoadingMessage ||
             status.Text.StartsWith("Сайт временно недоступен (HTTP 503). Повторяю"))) status.Text = "";
         linkLoad?.Cancel();
         linkLoad = null;
@@ -408,7 +410,7 @@ internal sealed partial class CatalogWindow : Window
             pending.Token.ThrowIfCancellationRequested();
             SetWebCard(product, input);
             MarkFilled(url, true);
-            Show("Проверьте карточку товара. Пустые поля можно заполнить вручную.");
+            Show(WebCardMessage(product));
         }
         catch (OperationCanceledException) when (pending.IsCancellationRequested) { }
         catch (Exception ex)
@@ -471,7 +473,7 @@ internal sealed partial class CatalogWindow : Window
             await dialog.ShowAsync();
             if (product is null) return;
             SetWebCard(product, url.Text.Trim());
-            Show("Проверьте карточку товара. Пустые поля можно заполнить вручную.");
+            Show(WebCardMessage(product));
         }
         finally { browser.Close(); }
     }
@@ -607,6 +609,12 @@ internal sealed partial class CatalogWindow : Window
         MarkFilled(url, products.Any(item => item.Link == url.Text.Trim()));
     }
 
+    private static string WebCardMessage(Product product) =>
+        product.ImportNotice.Length > 0 ? product.ImportNotice :
+        string.IsNullOrWhiteSpace(product.Specifications)
+            ? "Карточка загружена. Характеристики не найдены. Проверьте страницу через глобус или заполните поле вручную."
+            : "Проверьте карточку товара. Пустые поля можно заполнить вручную.";
+
     private void SetWebCard(Product product, string input)
     {
         if (webDraft is { } existing) RemoveCard(existing.Product, existing.Panel);
@@ -673,7 +681,7 @@ internal sealed partial class CatalogWindow : Window
             Show(missing == 0 ? $"Записано товаров: {snapshot.Length}."
                 : $"Записано товаров: {snapshot.Length}. Не удалось встроить фото: {missing}.",
                 missing == 0 ? InfoBarSeverity.Success : InfoBarSeverity.Warning);
-            _ = ShowSaved(snapshot.Length);
+            _ = ShowSaved("Успешно добавлено", $"Товаров записано в Excel: {snapshot.Length}");
         }
         catch (WorkbookInUseException ex)
         {
@@ -687,7 +695,7 @@ internal sealed partial class CatalogWindow : Window
         }
     }
 
-    private async Task ShowSaved(int count)
+    private async Task ShowSaved(string heading, string text)
     {
         var dark = root.ActualTheme == ElementTheme.Dark;
         var tone = dark ? Windows.UI.Color.FromArgb(255, 24, 24, 24) : Windows.UI.Color.FromArgb(255, 245, 245, 245);
@@ -696,12 +704,12 @@ internal sealed partial class CatalogWindow : Window
         overlay.Background = new AcrylicBrush { TintColor = tone, TintOpacity = 0.28, FallbackColor = tone };
         var title = new TextBlock
         {
-            Text = "Успешно добавлено",
+            Text = heading,
             FontSize = 21,
             FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
             TextAlignment = TextAlignment.Center
         };
-        var detail = new TextBlock { Text = $"Товаров записано в Excel: {count}", TextAlignment = TextAlignment.Center };
+        var detail = new TextBlock { Text = text, TextAlignment = TextAlignment.Center, TextWrapping = TextWrapping.Wrap };
         var message = new StackPanel { Spacing = 6 };
         message.Children.Add(title);
         message.Children.Add(detail);
