@@ -68,10 +68,14 @@ internal sealed partial class CatalogWindow : Window
         titleContent.Margin = new Thickness(20, 0, 0, 0);
         titleBar.Children.Add(titleContent);
         root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         root.RowDefinitions.Add(new RowDefinition());
-        Grid.SetRowSpan(ambient.Surface, 2);
+        Grid.SetRowSpan(ambient.Surface, 3);
         root.Children.Add(ambient.Surface);
         root.Children.Add(titleBar);
+        Grid.SetRow(updateBanner, 1);
+        root.Children.Add(updateBanner);
+        updateBanner.SizeChanged += (_, _) => QueueResize();
         var addSupplier = IconButton("Добавить поставщика", AddSupplier, new FontIcon { Glyph = "\uE710", FontSize = 17 });
         var openExcel = IconButton("Открыть Excel", OpenBook, new Image
         {
@@ -114,7 +118,7 @@ internal sealed partial class CatalogWindow : Window
         page.Children.Add(status);
         page.Children.Add(cards);
         scroll.Content = page;
-        Grid.SetRow(scroll, 1);
+        Grid.SetRow(scroll, 2);
         root.Children.Add(scroll);
         Content = root;
         root.Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
@@ -161,7 +165,9 @@ internal sealed partial class CatalogWindow : Window
             var work = DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Nearest).WorkArea;
             var width = Math.Min((int)Math.Round(560 * scale), work.Width);
             var frame = Math.Max(0, AppWindow.Size.Height - AppWindow.ClientSize.Height);
-            var contentHeight = ((scroll.Content as FrameworkElement)?.ActualHeight ?? 0) + TitleBarHeight;
+            var bannerHeight = updateBanner.Visibility == Visibility.Visible
+                ? updateBanner.ActualHeight + updateBanner.Margin.Top + updateBanner.Margin.Bottom : 0;
+            var contentHeight = ((scroll.Content as FrameworkElement)?.ActualHeight ?? 0) + TitleBarHeight + bannerHeight;
             var availableBelow = Math.Max(1, work.Y + work.Height - AppWindow.Position.Y);
             var height = Math.Min(availableBelow, (int)Math.Ceiling(contentHeight * scale) + frame);
             if (height <= TitleBarHeight * scale) return;
@@ -653,7 +659,7 @@ internal sealed partial class CatalogWindow : Window
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetLiveSetting(title,
             Microsoft.UI.Xaml.Automation.Peers.AutomationLiveSetting.Polite);
         overlay.Children.Add(card);
-        Grid.SetRowSpan(overlay, 2);
+        Grid.SetRowSpan(overlay, 3);
         root.Children.Add(overlay);
         savedOverlay = overlay;
         try

@@ -26,8 +26,9 @@ public partial class App : Application
             Exit();
             return;
         }
-        window = new CatalogWindow();
+        var catalogWindow = new CatalogWindow();
+        window = catalogWindow;
         window.Activate();
-        _ = GitHubUpdates.CheckAndStageAsync();
+        catalogWindow.StartUpdateCheck();
     }
 }

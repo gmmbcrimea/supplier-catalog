@@ -8,6 +8,8 @@ namespace SupplierCatalog;
 
 internal static class GitHubUpdates
 {
+    internal enum UpdateState { Downloading, Ready, Failed }
+    internal sealed record UpdateProgress(Version Version, UpdateState State);
     private const string Repository = "gmmbcrimea/supplier-catalog";
     private const string AssetName = "SupplierCatalog-Windows-x64.zip";
     private const string Executable = "SupplierCatalog.exe";
@@ -40,8 +42,9 @@ internal static class GitHubUpdates
         }
     }
 
-    public static async Task CheckAndStageAsync()
+    public static async Task CheckAndStageAsync(IProgress<UpdateProgress> progress)
     {
+        Version? downloading = null;
         try
         {
             using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(20) };
@@ -53,7 +56,11 @@ internal static class GitHubUpdates
             var tag = data.GetProperty("tag_name").GetString();
             if (!TryVersion(tag, out var version) || version <= Current) return;
             var destination = Path.Combine(Root, version.ToString(3));
-            if (File.Exists(Path.Combine(destination, Ready))) return;
+            if (File.Exists(Path.Combine(destination, Ready)))
+            {
+                progress.Report(new(version, UpdateState.Ready));
+                return;
+            }
             var asset = data.GetProperty("assets").EnumerateArray().FirstOrDefault(candidate =>
                 candidate.GetProperty("name").GetString() == AssetName);
             if (asset.ValueKind == JsonValueKind.Undefined ||
@@ -64,17 +71,21 @@ internal static class GitHubUpdates
             var download = asset.GetProperty("browser_download_url").GetString();
             var expectedUrl = $"https://github.com/{Repository}/releases/download/{tag}/{AssetName}";
             if (download != expectedUrl || expectedSize <= 0 || expectedSize > MaximumArchiveBytes) return;
-            await Stage(client, download, expectedSize, digest[7..], version, destination);
+            downloading = version;
+            progress.Report(new(version, UpdateState.Downloading));
+            var staged = await Stage(client, download, expectedSize, digest[7..], version, destination);
+            progress.Report(new(version, staged ? UpdateState.Ready : UpdateState.Failed));
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or HttpRequestException or
             OperationCanceledException or JsonException or InvalidOperationException or KeyNotFoundException or
             FormatException or ArgumentException or BadImageFormatException)
         {
             Debug.WriteLine(ex);
+            if (downloading is not null) progress.Report(new(downloading, UpdateState.Failed));
         }
     }
 
-    private static async Task Stage(HttpClient client, string url, long expectedSize, string sha256,
+    private static async Task<bool> Stage(HttpClient client, string url, long expectedSize, string sha256,
         Version version, string destination)
     {
         Directory.CreateDirectory(Root);
@@ -97,22 +108,23 @@ internal static class GitHubUpdates
                 while ((read = await source.ReadAsync(buffer, timeout.Token)) > 0)
                 {
                     total += read;
-                    if (total > expectedSize) return;
+                    if (total > expectedSize) return false;
                     hash.AppendData(buffer, 0, read);
                     await output.WriteAsync(buffer.AsMemory(0, read), timeout.Token);
                 }
                 if (total != expectedSize || !Convert.ToHexString(hash.GetHashAndReset()).Equals(sha256,
-                    StringComparison.OrdinalIgnoreCase)) return;
+                    StringComparison.OrdinalIgnoreCase)) return false;
             }
-            await Task.Run(() =>
+            return await Task.Run(() =>
             {
                 ZipFile.ExtractToDirectory(archive, extracted);
                 if (!File.Exists(Path.Combine(extracted, Executable)) ||
                     !File.Exists(Path.Combine(extracted, AssemblyFile)) ||
-                    AssemblyName.GetAssemblyName(Path.Combine(extracted, AssemblyFile)).Version != version) return;
+                    AssemblyName.GetAssemblyName(Path.Combine(extracted, AssemblyFile)).Version != version) return false;
                 File.WriteAllText(Path.Combine(extracted, Ready), version.ToString(3));
                 try { Directory.Move(extracted, destination); }
                 catch (IOException) when (File.Exists(Path.Combine(destination, Ready))) { }
+                return true;
             });
         }
         finally { Directory.Delete(staging, recursive: true); }
