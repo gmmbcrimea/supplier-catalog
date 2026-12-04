@@ -11,9 +11,10 @@ internal static partial class Importers
     private static readonly HttpClient Http = new(new HttpClientHandler
     {
         AutomaticDecompression = System.Net.DecompressionMethods.All
-    }) { Timeout = TimeSpan.FromSeconds(25) };
+    }) { Timeout = Timeout.InfiniteTimeSpan };
     private static readonly ConcurrentDictionary<string, DateTimeOffset> ServiceUnavailableUntil = new();
     private static readonly TimeSpan AutomaticRetryLimit = TimeSpan.FromSeconds(8);
+    private static readonly TimeSpan PageRequestTimeout = TimeSpan.FromSeconds(10);
 
     static Importers()
     {
@@ -114,16 +115,25 @@ internal static partial class Importers
                 continue;
             }
 
-            using var response = await client.GetAsync(address, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
-            if (response.StatusCode != HttpStatusCode.ServiceUnavailable)
-                return await ReadProduct(response, address, input, cancellationToken, inspectHtml);
+            using var requestTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            requestTimeout.CancelAfter(PageRequestTimeout);
+            try
+            {
+                using var response = await client.GetAsync(address, HttpCompletionOption.ResponseHeadersRead, requestTimeout.Token);
+                if (response.StatusCode != HttpStatusCode.ServiceUnavailable)
+                    return await ReadProduct(response, address, input, requestTimeout.Token, inspectHtml);
 
-            var now = DateTimeOffset.UtcNow;
-            var retryAfter = response.Headers.RetryAfter;
-            var delay = retryAfter?.Delta ?? (retryAfter?.Date is { } date ? date - now : TimeSpan.FromSeconds(5));
-            until = now + (delay < TimeSpan.FromSeconds(1) ? TimeSpan.FromSeconds(1) : delay);
-            until = ServiceUnavailableUntil.AddOrUpdate(host, until, (_, previous) => previous > until ? previous : until);
-            if (!retry) throw ServiceUnavailable(until);
+                var now = DateTimeOffset.UtcNow;
+                var retryAfter = response.Headers.RetryAfter;
+                var delay = retryAfter?.Delta ?? (retryAfter?.Date is { } date ? date - now : TimeSpan.FromSeconds(5));
+                until = now + (delay < TimeSpan.FromSeconds(1) ? TimeSpan.FromSeconds(1) : delay);
+                until = ServiceUnavailableUntil.AddOrUpdate(host, until, (_, previous) => previous > until ? previous : until);
+                if (!retry) throw ServiceUnavailable(until);
+            }
+            catch (OperationCanceledException ex) when (requestTimeout.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+            {
+                throw new TimeoutException($"Не удалось загрузить страницу за {PageRequestTimeout.TotalSeconds:0} секунд.", ex);
+            }
         }
     }
 
@@ -142,7 +152,7 @@ internal static partial class Importers
             throw new InvalidOperationException($"Сайт вернул HTTP {(int)response.StatusCode}. Можно заполнить карточку вручную.");
         if (response.Content.Headers.ContentLength > 12_000_000)
             throw new InvalidOperationException("Страница слишком большая. Попробуйте открыть её в браузере.");
-        await response.Content.LoadIntoBufferAsync(12_000_000).WaitAsync(TimeSpan.FromSeconds(25), cancellationToken);
+        await response.Content.LoadIntoBufferAsync(12_000_000).WaitAsync(cancellationToken);
         var html = await response.Content.ReadAsStringAsync(cancellationToken);
         inspectHtml?.Invoke(html);
         return ParseHtml(html, response.RequestMessage?.RequestUri ?? address, input);
