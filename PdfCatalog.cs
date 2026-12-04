@@ -6,13 +6,13 @@ namespace SupplierCatalog;
 
 internal static partial class Importers
 {
-    private static List<List<Word>> PdfLines(Page page)
+    private static List<List<Word>> PdfLines(Page page, double tolerance = 3)
     {
         var lines = new List<List<Word>>();
         foreach (var word in page.GetWords().OrderByDescending(word => word.BoundingBox.Bottom)
             .ThenBy(word => word.BoundingBox.Left))
         {
-            if (lines.Count == 0 || Math.Abs(lines[^1][0].BoundingBox.Bottom - word.BoundingBox.Bottom) > 3)
+            if (lines.Count == 0 || Math.Abs(lines[^1][0].BoundingBox.Bottom - word.BoundingBox.Bottom) > tolerance)
                 lines.Add([]);
             lines[^1].Add(word);
         }
@@ -69,14 +69,8 @@ internal static partial class Importers
                 byte[]? picture = null;
                 foreach (var image in candidates)
                 {
-                    if (image.TryGetPng(out picture) && picture?.Length > 0) break;
-                    var raw = image.RawBytes;
-                    if (raw.Length >= 3 && raw[0] == 255 && raw[1] == 216 && raw[2] == 255)
-                    {
-                        picture = raw.ToArray();
-                        break;
-                    }
-                    picture = null;
+                    picture = PdfPicture(image);
+                    if (picture is not null) break;
                 }
                 products.Add(new Product { Name = heading.Name, Article = article, Description = description,
                     Specifications = string.Join("\n", specs.Where(text => text.Length > 0)), Picture = picture });
@@ -87,4 +81,12 @@ internal static partial class Importers
 
     private static string LineText(IEnumerable<Word> words) =>
         string.Join(" ", words.OrderBy(word => word.BoundingBox.Left).Select(word => word.Text));
+
+    private static byte[]? PdfPicture(IPdfImage image)
+    {
+        if (image.TryGetPng(out var picture) && picture?.Length > 0) return picture;
+        var raw = image.RawBytes;
+        return raw.Length is >= 3 and <= 10_000_000 && raw[0] == 255 && raw[1] == 216 && raw[2] == 255
+            ? raw.ToArray() : null;
+    }
 }

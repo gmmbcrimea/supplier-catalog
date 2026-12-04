@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using System.Net;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using HtmlAgilityPack;
@@ -10,6 +12,8 @@ internal static partial class Importers
     {
         AutomaticDecompression = System.Net.DecompressionMethods.All
     }) { Timeout = TimeSpan.FromSeconds(25) };
+    private static readonly ConcurrentDictionary<string, DateTimeOffset> ServiceUnavailableUntil = new();
+    private static readonly TimeSpan AutomaticRetryLimit = TimeSpan.FromSeconds(8);
 
     static Importers()
     {
@@ -56,10 +60,54 @@ internal static partial class Importers
         return png?.ToArray();
     }
 
-    public static async Task<Product> FromWeb(string input, CancellationToken cancellationToken = default)
+    public static Task<Product> FromWeb(string input, CancellationToken cancellationToken = default,
+        Action<string>? report = null) => FromWeb(Http, input, cancellationToken, report);
+
+    internal static async Task<Product> FromWeb(HttpClient client, string input, CancellationToken cancellationToken,
+        Action<string>? report = null)
     {
         var address = WebUri(input) ?? throw new ArgumentException("Введите полный адрес товара, начинающийся с https:// или http://.");
-        using var response = await Http.GetAsync(address, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+        var host = address.IdnHost;
+        var retry = true;
+        while (true)
+        {
+            if (ServiceUnavailableUntil.TryGetValue(host, out var until))
+            {
+                var remaining = until - DateTimeOffset.UtcNow;
+                if (remaining > TimeSpan.Zero)
+                {
+                    if (!retry || remaining > AutomaticRetryLimit) throw ServiceUnavailable(until);
+                    report?.Invoke($"Сайт временно недоступен (HTTP 503). Повторяю через {Math.Ceiling(remaining.TotalSeconds):0} сек…");
+                    await Task.Delay(remaining, cancellationToken);
+                    retry = false;
+                    continue;
+                }
+                ServiceUnavailableUntil.TryRemove(new KeyValuePair<string, DateTimeOffset>(host, until));
+                continue;
+            }
+
+            using var response = await client.GetAsync(address, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+            if (response.StatusCode != HttpStatusCode.ServiceUnavailable)
+                return await ReadProduct(response, address, input, cancellationToken);
+
+            var now = DateTimeOffset.UtcNow;
+            var retryAfter = response.Headers.RetryAfter;
+            var delay = retryAfter?.Delta ?? (retryAfter?.Date is { } date ? date - now : TimeSpan.FromSeconds(5));
+            until = now + (delay < TimeSpan.FromSeconds(1) ? TimeSpan.FromSeconds(1) : delay);
+            until = ServiceUnavailableUntil.AddOrUpdate(host, until, (_, previous) => previous > until ? previous : until);
+            if (!retry) throw ServiceUnavailable(until);
+        }
+    }
+
+    private static InvalidOperationException ServiceUnavailable(DateTimeOffset until)
+    {
+        var seconds = Math.Max(1, Math.Ceiling((until - DateTimeOffset.UtcNow).TotalSeconds));
+        return new($"Сайт временно недоступен (HTTP 503). Через {seconds:0} сек. вставьте ссылку снова или заполните карточку вручную.");
+    }
+
+    private static async Task<Product> ReadProduct(HttpResponseMessage response, Uri address, string input,
+        CancellationToken cancellationToken)
+    {
         if (response.StatusCode is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
             throw new InvalidOperationException($"Сайт отказал в прямой загрузке (HTTP {(int)response.StatusCode}). Откройте страницу через глобус и извлеките данные, если сайт предоставит доступ.");
         if (!response.IsSuccessStatusCode)

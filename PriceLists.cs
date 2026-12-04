@@ -23,8 +23,10 @@ internal static partial class Importers
             _ => throw new ArgumentException("Поддерживаются XLSX, XLS, DOCX, DOC и PDF.")
         };
         var products = tables.SelectMany(Products).ToList();
-        return products.Count == 0 && Path.GetExtension(path).Equals(".pdf", StringComparison.OrdinalIgnoreCase)
-            ? ReadPdfCatalog(path) : products;
+        if (products.Count != 0 || !Path.GetExtension(path).Equals(".pdf", StringComparison.OrdinalIgnoreCase))
+            return products;
+        var catalog = ReadPdfCatalog(path);
+        return catalog.Count > 0 ? catalog : ReadEquipmentCatalog(path);
     }
 
     private static IEnumerable<IEnumerable<Cell[]>> LegacyExcelWithPictures(string path)

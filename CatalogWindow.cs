@@ -365,7 +365,8 @@ internal sealed partial class CatalogWindow : Window
     private void QueueLinkLoad()
     {
         if (url.Text.Length > 0) DismissSaved();
-        if (linkLoad is not null && status.Text == "Загружаю страницу…") status.Text = "";
+        if (linkLoad is not null && (status.Text == "Загружаю страницу…" ||
+            status.Text.StartsWith("Сайт временно недоступен (HTTP 503). Повторяю"))) status.Text = "";
         linkLoad?.Cancel();
         linkLoad = null;
         var input = url.Text.Trim();
@@ -397,7 +398,13 @@ internal sealed partial class CatalogWindow : Window
         {
             await Task.Delay(600, pending.Token);
             Show("Загружаю страницу…");
-            var product = await Importers.FromWeb(input, pending.Token);
+            var product = await Importers.FromWeb(input, pending.Token, message =>
+            {
+                DispatcherQueue.TryEnqueue(() =>
+                {
+                    if (linkLoad == pending && !pending.IsCancellationRequested) Show(message);
+                });
+            });
             pending.Token.ThrowIfCancellationRequested();
             SetWebCard(product, input);
             MarkFilled(url, true);
@@ -637,11 +644,13 @@ internal sealed partial class CatalogWindow : Window
     private async Task Save()
     {
         if (!Selected() || products.Count == 0) return;
-        if (RefreshWorkbookLock())
+        if (workbookLocked && catalog.IsWorkbookLocked())
         {
             ShakeWindow();
             return;
         }
+        SetWorkbookLocked(false);
+        workbookLockObserved = false;
         if (products.Any(p => string.IsNullOrWhiteSpace(p.Name)))
         {
             Show("Заполните название в каждой карточке.", InfoBarSeverity.Warning);
@@ -650,6 +659,7 @@ internal sealed partial class CatalogWindow : Window
         var name = (string)supplier.SelectedItem!;
         var snapshot = products.Select(p => p.Copy()).ToArray();
         cards.IsHitTestVisible = false;
+        writingWorkbook = true;
         Show("Записываю товары в Excel…");
         try
         {
@@ -665,11 +675,16 @@ internal sealed partial class CatalogWindow : Window
                 missing == 0 ? InfoBarSeverity.Success : InfoBarSeverity.Warning);
             _ = ShowSaved(snapshot.Length);
         }
-        catch (IOException) when (RefreshWorkbookLock())
+        catch (WorkbookInUseException ex)
         {
-            Show("");
+            SetWorkbookLocked(true);
+            Show(ex.Message, InfoBarSeverity.Warning);
         }
-        finally { cards.IsHitTestVisible = true; }
+        finally
+        {
+            writingWorkbook = false;
+            cards.IsHitTestVisible = true;
+        }
     }
 
     private async Task ShowSaved(int count)
@@ -754,7 +769,12 @@ internal sealed partial class CatalogWindow : Window
             Show("Книга появится после добавления первого поставщика.");
         else
         {
-            if (!RefreshWorkbookLock()) await Task.Run(catalog.PrepareForOpen);
+            if (!catalog.IsWorkbookLocked())
+            {
+                writingWorkbook = true;
+                try { await Task.Run(catalog.PrepareForOpen); }
+                finally { writingWorkbook = false; }
+            }
             System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(catalog.Path) { UseShellExecute = true });
         }
     }

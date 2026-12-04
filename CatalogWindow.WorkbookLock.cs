@@ -14,12 +14,14 @@ internal sealed partial class CatalogWindow
     private static readonly Color WorkbookWarningColor = Color.FromArgb(255, 196, 43, 45);
     private readonly TextBlock lockWarning = new()
     {
-        Text = "Книга занята. Закройте её в Excel, чтобы добавить товары.",
+        Text = "Книга Excel занята. Закройте её, если она открыта, и повторите запись.",
         TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed
     };
     private DispatcherQueueTimer? workbookMonitor;
     private DispatcherQueueTimer? shakeTimer;
     private bool workbookLocked;
+    private bool workbookLockObserved;
+    private bool writingWorkbook;
 
     private void StartWorkbookMonitor()
     {
@@ -37,17 +39,23 @@ internal sealed partial class CatalogWindow
         shakeTimer?.Stop();
     }
 
-    private bool RefreshWorkbookLock()
+    private void RefreshWorkbookLock()
     {
+        if (writingWorkbook) return;
         var locked = catalog.IsWorkbookLocked();
-        if (locked == workbookLocked) return locked;
+        if (!locked || workbookLockObserved) SetWorkbookLocked(locked);
+        workbookLockObserved = locked;
+    }
+
+    private void SetWorkbookLocked(bool locked)
+    {
+        if (locked == workbookLocked) return;
         workbookLocked = locked;
         lockWarning.Foreground = new SolidColorBrush(root.ActualTheme == ElementTheme.Dark
             ? Color.FromArgb(255, 255, 151, 151) : WorkbookWarningColor);
         lockWarning.Visibility = locked ? Visibility.Visible : Visibility.Collapsed;
         ApplyAppearance();
         if (locked) ShakeWindow();
-        return locked;
     }
 
     private void ShakeWindow()

@@ -35,8 +35,14 @@ internal sealed class Catalog
             "Каталог поставщиков", "Товары.xlsx");
     }
 
-    private XLWorkbook Load() => File.Exists(Path) && new FileInfo(Path).Length > 0
-        ? new XLWorkbook(Path) : new XLWorkbook();
+    private XLWorkbook Load()
+    {
+        try { return HasWorkbook ? new XLWorkbook(Path) : new XLWorkbook(); }
+        catch (IOException ex) when (IsSharingViolation(ex) && IsWorkbookLocked())
+        {
+            throw new WorkbookInUseException(ex);
+        }
+    }
 
     public bool HasWorkbook => File.Exists(Path) && new FileInfo(Path).Length > 0;
 
@@ -44,12 +50,15 @@ internal sealed class Catalog
     {
         try
         {
-            using var file = new FileStream(Path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            using var file = new FileStream(Path, FileMode.Open, FileAccess.ReadWrite,
+                FileShare.ReadWrite | FileShare.Delete);
             return false;
         }
-        catch (IOException error) { return (error.HResult & 0xFFFF) is 32 or 33; }
+        catch (IOException error) { return IsSharingViolation(error); }
         catch (UnauthorizedAccessException) { return false; }
     }
+
+    private static bool IsSharingViolation(IOException error) => (error.HResult & 0xFFFF) is 32 or 33;
 
     private static bool IsCatalogSheet(IXLWorksheet sheet) =>
         sheet.Cell("A1").GetString() == "Товар" &&
@@ -310,14 +319,19 @@ internal sealed class Catalog
         try
         {
             book.SaveAs(temp);
-            File.Move(temp, Path, true);
+            try { File.Move(temp, Path, true); }
+            catch (IOException ex) when (IsSharingViolation(ex)) { throw new WorkbookInUseException(ex); }
+            catch (UnauthorizedAccessException ex) when (IsWorkbookLocked()) { throw new WorkbookInUseException(ex); }
         }
-        catch (IOException ex)
+        catch (IOException ex) when (ex is not WorkbookInUseException)
         {
-            throw new IOException("Не удалось записать книгу. Если она открыта в Excel, закройте её и повторите.", ex);
+            throw new IOException("Не удалось записать книгу Excel. " + ex.Message, ex);
         }
         finally { File.Delete(temp); }
     }
 }
+
+internal sealed class WorkbookInUseException(Exception inner)
+    : IOException("Книга Excel занята. Закройте её, если она открыта, и повторите запись.", inner);
 
 
