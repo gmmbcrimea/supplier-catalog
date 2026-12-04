@@ -159,7 +159,7 @@ internal sealed partial class CatalogWindow : Window
         {
             QueueResize();
             StartWorkbookMonitor();
-            if (!preferences.TourSeen) DispatcherQueue.TryEnqueue(StartTour);
+            if (!preferences.TourSeenHere) DispatcherQueue.TryEnqueue(StartTour);
         };
         page.SizeChanged += (_, _) => QueueResize();
         try { Refresh(); }

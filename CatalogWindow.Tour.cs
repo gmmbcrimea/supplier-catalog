@@ -21,10 +21,9 @@ internal sealed partial class CatalogWindow
     private void StartTour()
     {
         if (tourOverlay is not null || root.XamlRoot is null || !ReferenceEquals(scroll.Content, page) || tourSteps.Count == 0) return;
-        if (!preferences.TourSeen)
+        if (!preferences.TourSeenHere)
         {
-            preferences.TourSeen = true;
-            try { preferences.Save(); }
+            try { preferences.MarkTourSeen(); }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 Show("Не удалось сохранить состояние обучения. " + ex.Message, InfoBarSeverity.Warning);

@@ -9,7 +9,7 @@ namespace SupplierCatalog;
 internal static class GitHubUpdates
 {
     internal enum UpdateState { Downloading, Ready, Failed }
-    internal sealed record UpdateProgress(Version Version, UpdateState State);
+    internal sealed record UpdateProgress(Version Version, UpdateState State, int Percent = 0);
     private const string Repository = "gmmbcrimea/supplier-catalog";
     private const string AssetName = "SupplierCatalog-Windows-x64.zip";
     private const string Executable = "SupplierCatalog.exe";
@@ -42,16 +42,28 @@ internal static class GitHubUpdates
         }
     }
 
-    public static async Task CheckAndStageAsync(IProgress<UpdateProgress> progress)
+    public static async Task MonitorAsync(IProgress<UpdateProgress> progress, CancellationToken cancellationToken)
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromMinutes(10));
+        try
+        {
+            do { await CheckAndStageAsync(progress, cancellationToken); }
+            while (await timer.WaitForNextTickAsync(cancellationToken));
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
+    }
+
+    private static async Task CheckAndStageAsync(IProgress<UpdateProgress> progress, CancellationToken cancellationToken)
     {
         Version? downloading = null;
         try
         {
             using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(20) };
             client.DefaultRequestHeaders.UserAgent.ParseAdd("SupplierCatalog/" + Current.ToString(3));
-            using var release = await client.GetAsync($"https://api.github.com/repos/{Repository}/releases/latest");
+            using var release = await client.GetAsync($"https://api.github.com/repos/{Repository}/releases/latest", cancellationToken);
             if (!release.IsSuccessStatusCode) return;
-            using var document = JsonDocument.Parse(await release.Content.ReadAsStreamAsync());
+            using var document = await JsonDocument.ParseAsync(await release.Content.ReadAsStreamAsync(cancellationToken),
+                cancellationToken: cancellationToken);
             var data = document.RootElement;
             var tag = data.GetProperty("tag_name").GetString();
             if (!TryVersion(tag, out var version) || version <= Current) return;
@@ -73,7 +85,8 @@ internal static class GitHubUpdates
             if (download != expectedUrl || expectedSize <= 0 || expectedSize > MaximumArchiveBytes) return;
             downloading = version;
             progress.Report(new(version, UpdateState.Downloading));
-            var staged = await Stage(client, download, expectedSize, digest[7..], version, destination);
+            var staged = await Stage(client, download, expectedSize, digest[7..], version, destination,
+                percent => progress.Report(new(version, UpdateState.Downloading, percent)), cancellationToken);
             progress.Report(new(version, staged ? UpdateState.Ready : UpdateState.Failed));
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or HttpRequestException or
@@ -81,12 +94,13 @@ internal static class GitHubUpdates
             FormatException or ArgumentException or BadImageFormatException)
         {
             Debug.WriteLine(ex);
-            if (downloading is not null) progress.Report(new(downloading, UpdateState.Failed));
+            if (downloading is not null && !cancellationToken.IsCancellationRequested)
+                progress.Report(new(downloading, UpdateState.Failed));
         }
     }
 
     private static async Task<bool> Stage(HttpClient client, string url, long expectedSize, string sha256,
-        Version version, string destination)
+        Version version, string destination, Action<int> report, CancellationToken cancellationToken)
     {
         Directory.CreateDirectory(Root);
         var staging = Path.Combine(Root, ".staging-" + Guid.NewGuid().ToString("N"));
@@ -95,7 +109,8 @@ internal static class GitHubUpdates
         {
             var archive = Path.Combine(staging, AssetName);
             var extracted = Path.Combine(staging, "app");
-            using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(8));
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(TimeSpan.FromMinutes(8));
             using var response = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
             response.EnsureSuccessStatusCode();
             using var source = await response.Content.ReadAsStreamAsync(timeout.Token);
@@ -104,6 +119,7 @@ internal static class GitHubUpdates
             {
                 var buffer = new byte[128 * 1024];
                 long total = 0;
+                var previous = 0;
                 int read;
                 while ((read = await source.ReadAsync(buffer, timeout.Token)) > 0)
                 {
@@ -111,6 +127,12 @@ internal static class GitHubUpdates
                     if (total > expectedSize) return false;
                     hash.AppendData(buffer, 0, read);
                     await output.WriteAsync(buffer.AsMemory(0, read), timeout.Token);
+                    var percent = (int)(100 * total / expectedSize);
+                    if (percent > previous)
+                    {
+                        previous = percent;
+                        report(percent);
+                    }
                 }
                 if (total != expectedSize || !Convert.ToHexString(hash.GetHashAndReset()).Equals(sha256,
                     StringComparison.OrdinalIgnoreCase)) return false;
@@ -125,7 +147,7 @@ internal static class GitHubUpdates
                 try { Directory.Move(extracted, destination); }
                 catch (IOException) when (File.Exists(Path.Combine(destination, Ready))) { }
                 return true;
-            });
+            }, cancellationToken);
         }
         finally { Directory.Delete(staging, recursive: true); }
     }
