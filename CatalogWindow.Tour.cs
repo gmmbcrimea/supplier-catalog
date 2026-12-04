@@ -18,9 +18,40 @@ internal sealed partial class CatalogWindow
     private void AddTourStep(FrameworkElement target, string title, string message) =>
         tourSteps.Add(new TourStep(target, title, message));
 
+    private List<TourStep> StepsInVisualOrder()
+    {
+        var candidates = tourSteps
+            .Where(step => step.Target.IsLoaded && step.Target.Visibility == Visibility.Visible &&
+                step.Target.ActualWidth > 0 && step.Target.ActualHeight > 0)
+            .Select(step => (Step: step, Bounds: step.Target.TransformToVisual(root).TransformBounds(
+                new Rect(0, 0, step.Target.ActualWidth, step.Target.ActualHeight))))
+            .OrderBy(item => item.Bounds.Top);
+        var ordered = new List<TourStep>();
+        var row = new List<(TourStep Step, Rect Bounds)>();
+        var rowBottom = double.PositiveInfinity;
+        foreach (var item in candidates)
+        {
+            // Controls in the same row can have different vertical alignment, as with the link field and its icons.
+            if (item.Bounds.Top >= rowBottom)
+            {
+                ordered.AddRange(row.OrderBy(cell => cell.Bounds.Left).Select(cell => cell.Step));
+                row.Clear();
+                rowBottom = double.PositiveInfinity;
+            }
+            row.Add(item);
+            rowBottom = Math.Min(rowBottom, item.Bounds.Bottom);
+        }
+        ordered.AddRange(row.OrderBy(cell => cell.Bounds.Left).Select(cell => cell.Step));
+        return ordered;
+    }
+
     private void StartTour()
     {
         if (tourOverlay is not null || root.XamlRoot is null || !ReferenceEquals(scroll.Content, page) || tourSteps.Count == 0) return;
+        scroll.ChangeView(null, 0, null, true);
+        root.UpdateLayout();
+        var steps = StepsInVisualOrder();
+        if (steps.Count == 0) return;
         if (!preferences.TourSeenHere)
         {
             try { preferences.MarkTourSeen(); }
@@ -30,7 +61,6 @@ internal sealed partial class CatalogWindow
             }
         }
 
-        scroll.ChangeView(null, 0, null, true);
         var dark = root.ActualTheme == ElementTheme.Dark;
         var background = dark ? Color.FromArgb(255, 38, 42, 48) : Color.FromArgb(255, 249, 250, 253);
         var animations = new Windows.UI.ViewManagement.UISettings().AnimationsEnabled;
@@ -86,7 +116,7 @@ internal sealed partial class CatalogWindow
             var width = overlay.ActualWidth;
             var height = overlay.ActualHeight;
             if (width <= 0 || height <= 0) return default;
-            var target = tourSteps[step].Target;
+            var target = steps[step].Target;
             var bounds = target.TransformToVisual(overlay).TransformBounds(new Rect(0, 0, target.ActualWidth, target.ActualHeight));
             var left = Math.Clamp(bounds.Left - 4, 0, width);
             var right = Math.Clamp(bounds.Right + 4, left, width);
@@ -146,12 +176,12 @@ internal sealed partial class CatalogWindow
 
         void DisplayStep()
         {
-            var current = tourSteps[step];
+            var current = steps[step];
             title.Text = current.Title;
             message.Text = current.Message;
-            count.Text = $"{step + 1} / {tourSteps.Count}";
+            count.Text = $"{step + 1} / {steps.Count}";
             back.IsEnabled = step > 0;
-            next.Content = step == tourSteps.Count - 1 ? "Готово" : "Далее";
+            next.Content = step == steps.Count - 1 ? "Готово" : "Далее";
         }
 
         async Task MoveTo(int index)
@@ -212,7 +242,7 @@ internal sealed partial class CatalogWindow
         next.Click += async (_, _) =>
         {
             if (moving || closing) return;
-            if (step + 1 == tourSteps.Count) await Finish();
+            if (step + 1 == steps.Count) await Finish();
             else await MoveTo(step + 1);
         };
         DisplayStep();

@@ -115,10 +115,14 @@ internal sealed class AmbientBackground : IDisposable
 
     public void FollowPointer(double x, double y)
     {
-        if (!animated || mode == "off" || Surface.ActualWidth <= 0 || Surface.ActualHeight <= 0) return;
-        pointerTarget = new Point(
-            9 * Math.Clamp(2 * x / Surface.ActualWidth - 1, -1, 1),
-            7 * Math.Clamp(2 * y / Surface.ActualHeight - 1, -1, 1));
+        if (Surface.ActualWidth <= 0 || Surface.ActualHeight <= 0) return;
+        FollowMotion(2 * x / Surface.ActualWidth - 1, 2 * y / Surface.ActualHeight - 1);
+    }
+
+    public void FollowMotion(double x, double y)
+    {
+        if (!animated || mode == "off") return;
+        pointerTarget = new Point(9 * Math.Clamp(x, -1, 1), 7 * Math.Clamp(y, -1, 1));
     }
 
     public void ResetPointer() => pointerTarget = default;

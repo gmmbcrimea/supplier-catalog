@@ -128,6 +128,7 @@ internal sealed partial class CatalogWindow : Window
         AddTourStep(save, "Запись товара", "Сверьте название, цену и характеристики. Нажмите «Добавить в базу», чтобы сохранить карточку в Excel.");
         AddTourStep(manual, "Ручной ввод", "Создайте пустую карточку без сайта или прайса. Если товар уже загружен, кнопка переведёт курсор в его поля.");
         AddTourStep(refreshPrices, "Обновление цен", "Приложение проверит цены по сохранённым ссылкам на всех листах поставщиков.");
+        AddTourStep(restartUpdate, "Установка обновления", "Если новая версия уже скачана, перезапустите приложение, чтобы установить её.");
         page.Children.Add(actions);
         page.Children.Add(lockWarning);
         cancelPrice = Button("Отмена", CancelPriceImport);
@@ -162,6 +163,7 @@ internal sealed partial class CatalogWindow : Window
         supplier.CornerRadius = url.CornerRadius = new CornerRadius(6);
         ApplyAppearance();
         SetTitleBar(titleBar);
+        TrackWindowDrag();
         url.TextChanged += (_, _) => QueueLinkLoad();
         supplier.SelectionChanged += (_, _) => QueueLinkLoad();
         Closed += (_, _) => { linkLoad?.Cancel(); priceRefresh?.Cancel(); resizeTimer?.Stop(); ambient.Dispose(); StopWorkbookMonitor(); };
@@ -302,6 +304,7 @@ internal sealed partial class CatalogWindow : Window
 
     private void UpdateControls()
     {
+        UpdateRestartAvailability();
         foreach (var control in actions.Children.OfType<Panel>().SelectMany(r => r.Children).OfType<Control>())
             control.IsEnabled = !busy;
         supplier.IsEnabled = !busy && products.Count == 0;

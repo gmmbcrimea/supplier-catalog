@@ -8,7 +8,7 @@ namespace SupplierCatalog;
 
 internal static class GitHubUpdates
 {
-    internal enum UpdateState { Downloading, Ready, Failed }
+    internal enum UpdateState { Downloading, Ready, Failed, UpToDate, CheckFailed }
     internal sealed record UpdateProgress(Version Version, UpdateState State, int Percent = 0);
     private const string Repository = "gmmbcrimea/supplier-catalog";
     private const string AssetName = "SupplierCatalog-Windows-x64.zip";
@@ -16,12 +16,14 @@ internal static class GitHubUpdates
     private const string Ready = ".ready";
     private const long MaximumArchiveBytes = 512L * 1024 * 1024;
     private static readonly Version Current = typeof(GitHubUpdates).Assembly.GetName().Version!;
+    private static readonly object CheckGate = new();
+    private static Task<UpdateProgress>? activeCheck;
     private static readonly string Root = Environment.GetEnvironmentVariable("SUPPLIER_CATALOG_UPDATE_ROOT") ??
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SupplierCatalog", "versions");
 
-    public static bool TryStartReadyVersion()
+    public static bool TryStartReadyVersion(bool restartRequested = false)
     {
-        if (Environment.GetEnvironmentVariable(FolderUpdate.SkipUpdateVariable) == "1") return false;
+        if (!restartRequested && Environment.GetEnvironmentVariable(FolderUpdate.SkipUpdateVariable) == "1") return false;
         try
         {
             var ready = FindReadyVersion();
@@ -31,7 +33,6 @@ internal static class GitHubUpdates
                 WorkingDirectory = ready,
                 UseShellExecute = false
             };
-            if (!File.Exists(Path.Combine(ready, FolderUpdate.ManifestName))) return false;
             start.ArgumentList.Add("--apply-staged-update");
             start.ArgumentList.Add(InstallationLayout.Root);
             start.ArgumentList.Add(Environment.ProcessId.ToString(System.Globalization.CultureInfo.InvariantCulture));
@@ -57,7 +58,15 @@ internal static class GitHubUpdates
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
     }
 
-    private static async Task CheckAndStageAsync(IProgress<UpdateProgress> progress, CancellationToken cancellationToken)
+    internal static Task<UpdateProgress> CheckAndStageAsync(IProgress<UpdateProgress> progress,
+        CancellationToken cancellationToken)
+    {
+        lock (CheckGate)
+            return activeCheck is { IsCompleted: false } ? activeCheck : activeCheck = CheckCoreAsync(progress, cancellationToken);
+    }
+
+    private static async Task<UpdateProgress> CheckCoreAsync(IProgress<UpdateProgress> progress,
+        CancellationToken cancellationToken)
     {
         Version? downloading = null;
         try
@@ -65,41 +74,49 @@ internal static class GitHubUpdates
             using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(20) };
             client.DefaultRequestHeaders.UserAgent.ParseAdd("SupplierCatalog/" + Current.ToString(3));
             using var release = await client.GetAsync($"https://api.github.com/repos/{Repository}/releases/latest", cancellationToken);
-            if (!release.IsSuccessStatusCode) return;
+            if (!release.IsSuccessStatusCode) return new(Current, UpdateState.CheckFailed);
             using var document = await JsonDocument.ParseAsync(await release.Content.ReadAsStreamAsync(cancellationToken),
                 cancellationToken: cancellationToken);
             var data = document.RootElement;
             var tag = data.GetProperty("tag_name").GetString();
-            if (!TryVersion(tag, out var version) || version <= Current) return;
+            if (!TryVersion(tag, out var version)) return new(Current, UpdateState.CheckFailed);
+            if (version <= Current) return new(Current, UpdateState.UpToDate);
             var destination = Path.Combine(Root, version.ToString(3));
-            if (File.Exists(Path.Combine(destination, Ready)))
+            if (IsReady(destination))
             {
-                progress.Report(new(version, UpdateState.Ready));
-                return;
+                var ready = new UpdateProgress(version, UpdateState.Ready);
+                progress.Report(ready);
+                return ready;
             }
             var asset = data.GetProperty("assets").EnumerateArray().FirstOrDefault(candidate =>
                 candidate.GetProperty("name").GetString() == AssetName);
             if (asset.ValueKind == JsonValueKind.Undefined ||
                 !asset.TryGetProperty("digest", out var digestValue) ||
                 digestValue.GetString() is not { Length: 71 } digest ||
-                !digest.StartsWith("sha256:", StringComparison.Ordinal)) return;
+                !digest.StartsWith("sha256:", StringComparison.Ordinal)) return new(version, UpdateState.CheckFailed);
             var expectedSize = asset.GetProperty("size").GetInt64();
             var download = asset.GetProperty("browser_download_url").GetString();
             var expectedUrl = $"https://github.com/{Repository}/releases/download/{tag}/{AssetName}";
-            if (download != expectedUrl || expectedSize <= 0 || expectedSize > MaximumArchiveBytes) return;
+            if (download != expectedUrl || expectedSize <= 0 || expectedSize > MaximumArchiveBytes)
+                return new(version, UpdateState.CheckFailed);
             downloading = version;
             progress.Report(new(version, UpdateState.Downloading));
             var staged = await Stage(client, download, expectedSize, digest[7..], version, destination,
                 percent => progress.Report(new(version, UpdateState.Downloading, percent)), cancellationToken);
-            progress.Report(new(version, staged ? UpdateState.Ready : UpdateState.Failed));
+            var result = new UpdateProgress(version, staged ? UpdateState.Ready : UpdateState.Failed);
+            progress.Report(result);
+            return result;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or HttpRequestException or
             OperationCanceledException or JsonException or InvalidOperationException or KeyNotFoundException or
-            FormatException or ArgumentException or BadImageFormatException)
+            FormatException or ArgumentException or BadImageFormatException or InvalidDataException)
         {
             Debug.WriteLine(ex);
-            if (downloading is not null && !cancellationToken.IsCancellationRequested)
-                progress.Report(new(downloading, UpdateState.Failed));
+            cancellationToken.ThrowIfCancellationRequested();
+            if (downloading is null) return new(Current, UpdateState.CheckFailed);
+            var failed = new UpdateProgress(downloading, UpdateState.Failed);
+            progress.Report(failed);
+            return failed;
         }
     }
 
@@ -145,11 +162,12 @@ internal static class GitHubUpdates
             {
                 ZipFile.ExtractToDirectory(archive, extracted);
                 var assembly = InstallationLayout.AssemblyPath(extracted);
-                if (!File.Exists(Path.Combine(extracted, Executable)) || !File.Exists(assembly) ||
+                if (!File.Exists(Path.Combine(extracted, Executable)) ||
+                    !File.Exists(Path.Combine(extracted, FolderUpdate.ManifestName)) || !File.Exists(assembly) ||
                     AssemblyName.GetAssemblyName(assembly).Version != version) return false;
                 File.WriteAllText(Path.Combine(extracted, Ready), version.ToString(3));
                 try { Directory.Move(extracted, destination); }
-                catch (IOException) when (File.Exists(Path.Combine(destination, Ready))) { }
+                catch (IOException) when (IsReady(destination)) { }
                 return true;
             }, cancellationToken);
         }
@@ -161,11 +179,14 @@ internal static class GitHubUpdates
         if (!Directory.Exists(Root)) return null;
         return Directory.EnumerateDirectories(Root)
             .Select(path => (Path: path, Valid: TryVersion(Path.GetFileName(path), out var version), Version: version))
-            .Where(item => item.Valid && item.Version > Current &&
-                File.Exists(Path.Combine(item.Path, Ready)) && File.Exists(Path.Combine(item.Path, Executable)))
+            .Where(item => item.Valid && item.Version > Current && IsReady(item.Path))
             .OrderByDescending(item => item.Version)
             .Select(item => item.Path).FirstOrDefault();
     }
+
+    private static bool IsReady(string path) =>
+        File.Exists(Path.Combine(path, Ready)) && File.Exists(Path.Combine(path, Executable)) &&
+        File.Exists(Path.Combine(path, FolderUpdate.ManifestName));
 
     private static bool TryVersion(string? name, out Version version)
     {

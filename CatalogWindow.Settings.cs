@@ -54,10 +54,18 @@ internal sealed partial class CatalogWindow
             {
                 if (fileAction) return;
                 fileAction = true;
+                settingsIdle = false;
+                UpdateRestartAvailability();
                 back.IsEnabled = false;
                 try { await command(); }
                 catch (Exception ex) { feedback.Text = ex.Message; }
-                finally { fileAction = false; back.IsEnabled = true; }
+                finally
+                {
+                    fileAction = false;
+                    settingsIdle = !returned.Task.IsCompleted;
+                    back.IsEnabled = true;
+                    UpdateRestartAvailability();
+                }
             };
             return button;
         }
@@ -100,12 +108,16 @@ internal sealed partial class CatalogWindow
         }, products.Count == 0));
         if (products.Count > 0) feedback.Text = "Сохраните или удалите карточки перед сменой базы.";
         body.Children.Add(feedback);
-        body.Children.Add(FileButton("Показать обучение", () =>
+        var updateFeedback = new TextBlock { TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed };
+        var tutorial = FileButton("Показать обучение", () =>
         {
             replayTour = true;
             returned.TrySetResult();
             return Task.CompletedTask;
-        }, true));
+        }, true);
+        var checkUpdate = FileButton("Проверить обновления", () => CheckForUpdates(updateFeedback), true);
+        body.Children.Add(Row(tutorial, checkUpdate));
+        body.Children.Add(updateFeedback);
         body.Children.Add(new TextBlock
         {
             Text = "v" + typeof(CatalogWindow).Assembly.GetName().Version!.ToString(3),
@@ -134,13 +146,17 @@ internal sealed partial class CatalogWindow
         var previousOffset = scroll.VerticalOffset;
         body.SizeChanged += (_, _) => QueueResize();
         scroll.Content = body;
+        settingsIdle = true;
+        UpdateRestartAvailability();
         scroll.ChangeView(null, 0, null, true);
         back.Focus(FocusState.Programmatic);
         void OnClosed(object sender, WindowEventArgs args) => returned.TrySetResult();
         Closed += OnClosed;
         await returned.Task;
         Closed -= OnClosed;
+        settingsIdle = false;
         if (root.XamlRoot is null) return;
+        UpdateRestartAvailability();
         scroll.Content = page;
         scroll.UpdateLayout();
         scroll.ChangeView(null, previousOffset, null, true);
