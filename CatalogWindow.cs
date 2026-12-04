@@ -4,6 +4,8 @@ using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Animation;
 using Microsoft.UI.Windowing;
 using Windows.Storage.Pickers;
+using Windows.ApplicationModel.DataTransfer;
+using Windows.Storage;
 
 namespace SupplierCatalog;
 
@@ -11,6 +13,7 @@ internal sealed partial class CatalogWindow : Window
 {
     private Catalog catalog;
     private readonly CatalogPreferences preferences = CatalogPreferences.Load();
+    private static readonly string[] PriceExtensions = [".xlsx", ".xls", ".docx", ".doc", ".pdf"];
     private readonly ComboBox supplier = new() { PlaceholderText = "Выберите поставщика", HorizontalAlignment = HorizontalAlignment.Stretch };
     private readonly TextBox url = new() { Header = "Ссылка на товар", PlaceholderText = "https://…" };
     private readonly StackPanel cards = new() { Spacing = 16 };
@@ -114,6 +117,10 @@ internal sealed partial class CatalogWindow : Window
         Grid.SetRow(scroll, 1);
         root.Children.Add(scroll);
         Content = root;
+        root.Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
+        root.AllowDrop = true;
+        root.AddHandler(UIElement.DragOverEvent, new DragEventHandler(OnPriceDragOver), true);
+        root.AddHandler(UIElement.DropEvent, new DragEventHandler(OnPriceDrop), true);
         root.AddHandler(UIElement.PointerMovedEvent, new Microsoft.UI.Xaml.Input.PointerEventHandler((_, args) =>
         {
             var position = args.GetCurrentPoint(root).Position;
@@ -248,16 +255,18 @@ internal sealed partial class CatalogWindow : Window
     private Button Button(string label, Func<Task> command)
     {
         var button = new Button { Content = label, CornerRadius = new CornerRadius(6) };
-        button.Click += async (_, _) =>
-        {
-            if (busy) return;
-            busy = true;
-            UpdateControls();
-            try { await command(); }
-            catch (Exception ex) { Show(ex.Message, InfoBarSeverity.Error); }
-            finally { busy = false; UpdateControls(); }
-        };
+        button.Click += async (_, _) => await RunCommand(command);
         return button;
+    }
+
+    private async Task RunCommand(Func<Task> command)
+    {
+        if (busy) return;
+        busy = true;
+        UpdateControls();
+        try { await command(); }
+        catch (Exception ex) { Show(ex.Message, InfoBarSeverity.Error); }
+        finally { busy = false; UpdateControls(); }
     }
 
     private void UpdateControls()
@@ -422,10 +431,54 @@ internal sealed partial class CatalogWindow : Window
     private async Task LoadPrice()
     {
         if (!Selected()) return;
-        var path = await Pick(".xlsx", ".xls", ".docx", ".pdf");
+        var path = await Pick(PriceExtensions);
         if (path is null) return;
+        await ImportPrice(path);
+    }
+
+    private void OnPriceDragOver(object sender, DragEventArgs args)
+    {
+        if (busy || !ReferenceEquals(scroll.Content, page) || !args.DataView.Contains(StandardDataFormats.StorageItems)) return;
+        args.AcceptedOperation = DataPackageOperation.Copy;
+        args.DragUIOverride.Caption = "Импортировать прайс";
+        args.Handled = true;
+    }
+
+    private async void OnPriceDrop(object sender, DragEventArgs args)
+    {
+        if (busy || !ReferenceEquals(scroll.Content, page) || !args.DataView.Contains(StandardDataFormats.StorageItems)) return;
+        args.Handled = true;
+        var deferral = args.GetDeferral();
+        string[] paths = [];
+        try
+        {
+            paths = (await args.DataView.GetStorageItemsAsync()).OfType<StorageFile>()
+                .Select(file => file.Path)
+                .Where(path => PriceExtensions.Contains(Path.GetExtension(path), StringComparer.OrdinalIgnoreCase))
+                .ToArray();
+        }
+        catch (Exception ex)
+        {
+            Show(ex.Message, InfoBarSeverity.Error);
+            return;
+        }
+        finally { deferral.Complete(); }
+
+        await RunCommand(async () =>
+        {
+            if (paths.Length == 0)
+            {
+                Show("Перетащите прайс в формате XLS, XLSX, DOC, DOCX или PDF.", InfoBarSeverity.Warning);
+                return;
+            }
+            if (Selected()) await ImportPrice(paths);
+        });
+    }
+
+    private async Task ImportPrice(params string[] paths)
+    {
         Show("Читаю прайс…");
-        var imported = await Task.Run(() => Importers.FromFile(path));
+        var imported = await Task.Run(() => paths.SelectMany(Importers.FromFile).ToList());
         foreach (var product in imported) AddCard(product, imported: true);
         Show(imported.Count == 0 ? "Товарные строки не найдены. Проверьте заголовки таблицы или добавьте товар вручную."
             : $"Найдено строк: {imported.Count}. Проверьте карточки перед записью.",
@@ -446,6 +499,12 @@ internal sealed partial class CatalogWindow : Window
         fields.Children.Add(Field("Ссылка на фото", product.Photo, text => product.Photo = text, imported));
         var photo = new TextBlock { Text = product.Picture is null ? "Файл фото не выбран" : "Фото из прайса", TextWrapping = TextWrapping.Wrap };
         fields.Children.Add(photo);
+        var preview = new Image { Width = 160, Height = 100, Stretch = Stretch.Uniform,
+            HorizontalAlignment = HorizontalAlignment.Left, Visibility = Visibility.Collapsed };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(preview, "Предпросмотр фото товара");
+        fields.Children.Add(preview);
+        if (product.Picture is { Length: > 0 } initialPicture)
+            _ = ShowPhotoPreview(preview, initialPicture);
         fields.Children.Add(Row(Button("Выбрать фото", async () =>
         {
             var path = await Pick(".png", ".jpg", ".jpeg");
@@ -453,6 +512,7 @@ internal sealed partial class CatalogWindow : Window
             if (new FileInfo(path).Length > 10_000_000) throw new InvalidOperationException("Максимальный размер фото — 10 МБ.");
             product.Picture = await File.ReadAllBytesAsync(path);
             photo.Text = Path.GetFileName(path);
+            await ShowPhotoPreview(preview, product.Picture);
         }), Button("Удалить карточку", () =>
         {
             RemoveCard(product, panel);
@@ -461,6 +521,24 @@ internal sealed partial class CatalogWindow : Window
         cards.Children.Add(panel);
         products.Add(product);
         return panel;
+    }
+
+    private static async Task ShowPhotoPreview(Image preview, byte[] bytes)
+    {
+        preview.Visibility = Visibility.Collapsed;
+        try
+        {
+            using var source = new MemoryStream(bytes, writable: false);
+            var bitmap = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage { DecodePixelWidth = 240 };
+            using var stream = source.AsRandomAccessStream();
+            await bitmap.SetSourceAsync(stream);
+            preview.Source = bitmap;
+            preview.Visibility = Visibility.Visible;
+        }
+        catch (Exception ex) when (ex is IOException or ArgumentException or System.Runtime.InteropServices.COMException)
+        {
+            System.Diagnostics.Debug.WriteLine(ex);
+        }
     }
 
     private void RemoveCard(Product product, Border panel)
