@@ -41,6 +41,7 @@ internal sealed partial class CatalogWindow : Window
     private int targetHeight;
     private int targetWidth;
     private CancellationTokenSource? linkLoad;
+    private Grid? browserPage;
     private Grid? savedOverlay;
     private bool busy;
 
@@ -190,7 +191,8 @@ internal sealed partial class CatalogWindow : Window
             var frame = Math.Max(0, AppWindow.Size.Height - AppWindow.ClientSize.Height);
             var bannerHeight = updateBanner.Visibility == Visibility.Visible
                 ? updateBanner.ActualHeight + updateBanner.Margin.Top + updateBanner.Margin.Bottom : 0;
-            var contentHeight = ((scroll.Content as FrameworkElement)?.ActualHeight ?? 0) + TitleBarHeight + bannerHeight;
+            var bodyHeight = browserPage is not null ? 520 : (scroll.Content as FrameworkElement)?.ActualHeight ?? 0;
+            var contentHeight = bodyHeight + TitleBarHeight + bannerHeight;
             var availableBelow = Math.Max(1, work.Y + work.Height - AppWindow.Position.Y);
             var height = Math.Min(availableBelow, (int)Math.Ceiling(contentHeight * scale) + frame);
             if (height <= TitleBarHeight * scale) return;
@@ -434,48 +436,193 @@ internal sealed partial class CatalogWindow : Window
         linkLoad?.Cancel();
         var address = Importers.WebUri(url.Text.Trim()) ??
             throw new ArgumentException("Введите полный адрес товара, начинающийся с https:// или http://.");
-        var browser = new WebView2 { Height = 410, Source = address };
-        var pageLoaded = false;
-        browser.NavigationStarting += (_, _) => pageLoaded = false;
-        browser.NavigationCompleted += (_, args) => pageLoaded = args.IsSuccess;
-        var content = new StackPanel { Spacing = 8 };
-        content.Children.Add(new TextBlock
+        WebView2? browser = null;
+        var message = new TextBlock
         {
-            Text = "Дождитесь загрузки страницы и выберите нужный товар или вариант.",
+            Text = "Открываю браузер…",
             TextWrapping = TextWrapping.Wrap
-        });
-        content.Children.Add(browser);
-        var dialog = new ContentDialog { XamlRoot = root.XamlRoot, Title = "Страница товара",
-            Content = content, PrimaryButtonText = "Извлечь данные", CloseButtonText = "Отмена" };
-        Product? product = null;
-        dialog.PrimaryButtonClick += async (_, args) =>
+        };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetLiveSetting(message,
+            Microsoft.UI.Xaml.Automation.Peers.AutomationLiveSetting.Polite);
+        var translate = new TranslateTransform();
+        var segment = new Border
         {
-            var deferral = args.GetDeferral();
+            CornerRadius = new CornerRadius(2), Background = AccentBrush(AccentPalette.Find(preferences.Accent)),
+            HorizontalAlignment = HorizontalAlignment.Left, RenderTransform = translate
+        };
+        var loading = new Border
+        {
+            Height = 4, CornerRadius = new CornerRadius(2), Child = segment,
+            Background = new SolidColorBrush(Windows.UI.Color.FromArgb(65, 128, 128, 128))
+        };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(loading, "Загрузка страницы товара");
+        var animations = new Windows.UI.ViewManagement.UISettings().AnimationsEnabled;
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        var progressTimer = DispatcherQueue.CreateTimer();
+        progressTimer.Interval = TimeSpan.FromMilliseconds(30);
+        void DrawProgress()
+        {
+            var width = loading.ActualWidth;
+            var length = width / 4;
+            if (!animations)
+            {
+                segment.Width = length;
+                translate.X = 0;
+                return;
+            }
+            var left = (width + length) * ((clock.ElapsedMilliseconds % 1250) / 1250.0) - length;
+            translate.X = Math.Max(0, left);
+            segment.Width = Math.Max(0, Math.Min(width, left + length) - translate.X);
+        }
+        progressTimer.Tick += (_, _) => DrawProgress();
+        loading.SizeChanged += (_, _) => DrawProgress();
+        var completion = new TaskCompletionSource<Product?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var back = new Button { Content = "Назад", CornerRadius = new CornerRadius(6) };
+        var extract = new Button { Content = "Извлечь данные", IsEnabled = false, CornerRadius = new CornerRadius(6) };
+        back.Click += (_, _) => completion.TrySetResult(null);
+        var heading = new TextBlock { Text = "Страница товара", VerticalAlignment = VerticalAlignment.Center };
+        var header = new StackPanel { Spacing = 8 };
+        header.Children.Add(CommandRow(1, back, heading, extract));
+        header.Children.Add(message);
+        header.Children.Add(loading);
+        var openExternal = new Button
+        {
+            Content = "Открыть в обычном браузере",
+            CornerRadius = new CornerRadius(6),
+            Visibility = Visibility.Collapsed
+        };
+        openExternal.Click += async (_, _) =>
+        {
             try
             {
-                var current = Importers.WebUri(browser.Source?.AbsoluteUri);
-                if (browser.CoreWebView2 is null || current is null || !pageLoaded)
-                    throw new InvalidOperationException("Страница ещё загружается или сайт не предоставил доступ.");
-                var json = await browser.ExecuteScriptAsync("document.documentElement.outerHTML.slice(0, 6000000)");
-                var html = System.Text.Json.JsonSerializer.Deserialize<string>(json) ?? "";
-                product = Importers.ParseHtml(html, current, current.AbsoluteUri);
+                if (!await Windows.System.Launcher.LaunchUriAsync(address))
+                    message.Text = "Не удалось открыть ссылку в браузере Windows.";
             }
             catch (Exception ex)
             {
-                args.Cancel = true;
-                var message = (TextBlock)content.Children[0];
-                message.Text = ex.Message;
+                System.Diagnostics.Debug.WriteLine(ex);
+                message.Text = "Не удалось открыть ссылку в браузере Windows.";
             }
-            finally { deferral.Complete(); }
         };
+        header.Children.Add(openExternal);
+        var content = new Grid { Padding = new Thickness(20, 10, 20, 16), RowSpacing = 8 };
+        content.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        content.RowDefinitions.Add(new RowDefinition());
+        content.Children.Add(header);
+        Grid.SetRow(content, 2);
+        ulong? navigationId = null;
+        var pageLoaded = false;
+        var extracting = false;
+        void SetPageStatus(string text, bool pending)
+        {
+            message.Text = text;
+            loading.Visibility = pending ? Visibility.Visible : Visibility.Collapsed;
+            if (pending && animations) progressTimer.Start();
+            else progressTimer.Stop();
+            extract.IsEnabled = pageLoaded && !extracting;
+            if (Microsoft.UI.Xaml.Automation.Peers.FrameworkElementAutomationPeer.FromElement(message) is { } peer)
+                peer.RaiseAutomationEvent(Microsoft.UI.Xaml.Automation.Peers.AutomationEvents.LiveRegionChanged);
+        }
+        async Task InitializeBrowser()
+        {
+            try
+            {
+                var view = new WebView2();
+                browser = view;
+                Grid.SetRow(view, 1);
+                content.Children.Add(view);
+                view.NavigationStarting += (_, args) =>
+                {
+                    if (completion.Task.IsCompleted) return;
+                    navigationId = args.NavigationId;
+                    pageLoaded = false;
+                    SetPageStatus("Загружаю страницу товара…", true);
+                };
+                view.NavigationCompleted += (_, args) =>
+                {
+                    if (completion.Task.IsCompleted || args.NavigationId != navigationId) return;
+                    pageLoaded = args.IsSuccess && args.HttpStatusCode < 400 && Importers.WebUri(view.Source?.AbsoluteUri) is not null;
+                    var text = pageLoaded ? "Страница открыта. Выберите нужный товар или вариант и нажмите «Извлечь данные»."
+                        : args.HttpStatusCode >= 400 ? $"Сайт вернул HTTP {args.HttpStatusCode}."
+                        : $"Не удалось загрузить страницу ({args.WebErrorStatus}).";
+                    SetPageStatus(text, false);
+                    openExternal.Visibility = pageLoaded ? Visibility.Collapsed : Visibility.Visible;
+                };
+                var profile = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "SupplierCatalog", "WebView2");
+                var environment = await Microsoft.Web.WebView2.Core.CoreWebView2Environment.CreateWithOptionsAsync(
+                    null, profile, null);
+                if (completion.Task.IsCompleted) return;
+                await view.EnsureCoreWebView2Async(environment);
+                if (!completion.Task.IsCompleted) view.Source = address;
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine(ex);
+                if (!completion.Task.IsCompleted)
+                {
+                    var error = ex.HResult == unchecked((int)0x80070002)
+                        ? "Не удалось запустить встроенный браузер. Проверьте установку Microsoft Edge WebView2 Runtime."
+                        : $"Не удалось запустить встроенный браузер (0x{ex.HResult:X8}).";
+                    SetPageStatus(error, false);
+                    openExternal.Visibility = Visibility.Visible;
+                }
+            }
+        }
+        extract.Click += async (_, _) =>
+        {
+            var currentNavigation = navigationId;
+            var view = browser;
+            var current = Importers.WebUri(view?.Source?.AbsoluteUri);
+            if (extracting || view?.CoreWebView2 is null || current is null || !pageLoaded) return;
+            try
+            {
+                extracting = true;
+                SetPageStatus("Извлекаю данные товара…", true);
+                var json = await view.ExecuteScriptAsync("document.documentElement.outerHTML.slice(0, 6000000)");
+                if (completion.Task.IsCompleted || !pageLoaded || currentNavigation != navigationId) return;
+                var html = System.Text.Json.JsonSerializer.Deserialize<string>(json) ?? "";
+                completion.TrySetResult(Importers.ParseHtml(html, current, current.AbsoluteUri));
+            }
+            catch (Exception ex)
+            {
+                if (!completion.Task.IsCompleted && currentNavigation == navigationId) SetPageStatus(ex.Message, false);
+            }
+            finally
+            {
+                extracting = false;
+                if (!completion.Task.IsCompleted) extract.IsEnabled = pageLoaded;
+            }
+        };
+        void OnWindowClosed(object sender, WindowEventArgs args) => completion.TrySetResult(null);
+        Closed += OnWindowClosed;
         try
         {
-            await dialog.ShowAsync();
+            browserPage = content;
+            scroll.Visibility = Visibility.Collapsed;
+            root.Children.Add(content);
+            if (animations) progressTimer.Start();
+            QueueResize();
+            // Let the page and progress indicator render before WebView2 starts initialization.
+            if (!DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+            {
+                if (!completion.Task.IsCompleted) _ = InitializeBrowser();
+            })) completion.TrySetResult(null);
+            var product = await completion.Task;
             if (product is null) return;
             SetWebCard(product, url.Text.Trim());
             Show(WebCardMessage(product));
         }
-        finally { browser.Close(); }
+        finally
+        {
+            Closed -= OnWindowClosed;
+            progressTimer.Stop();
+            browser?.Close();
+            root.Children.Remove(content);
+            browserPage = null;
+            scroll.Visibility = Visibility.Visible;
+            QueueResize();
+        }
     }
 
     private async Task<string?> Pick(params string[] extensions)
