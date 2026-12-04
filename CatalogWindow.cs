@@ -511,6 +511,8 @@ internal sealed partial class CatalogWindow : Window
         content.Children.Add(header);
         Grid.SetRow(content, 2);
         ulong? navigationId = null;
+        var navigationFinished = false;
+        var errorPage = false;
         var pageLoaded = false;
         var extracting = false;
         void SetPageStatus(string text, bool pending)
@@ -535,17 +537,24 @@ internal sealed partial class CatalogWindow : Window
                 {
                     if (completion.Task.IsCompleted) return;
                     navigationId = args.NavigationId;
+                    navigationFinished = false;
+                    errorPage = false;
                     pageLoaded = false;
+                    openExternal.Visibility = Visibility.Collapsed;
                     SetPageStatus("Загружаю страницу товара…", true);
                 };
                 view.NavigationCompleted += (_, args) =>
                 {
                     if (completion.Task.IsCompleted || args.NavigationId != navigationId) return;
-                    pageLoaded = args.IsSuccess && args.HttpStatusCode < 400 && Importers.WebUri(view.Source?.AbsoluteUri) is not null;
-                    var text = pageLoaded ? "Страница открыта. Выберите нужный товар или вариант и нажмите «Извлечь данные»."
+                    navigationFinished = true;
+                    pageLoaded = (args.IsSuccess || pageLoaded) && !errorPage && args.HttpStatusCode < 400 &&
+                        Importers.WebUri(view.Source?.AbsoluteUri) is not null;
+                    var text = pageLoaded && args.IsSuccess
+                        ? "Страница открыта. Выберите нужный товар или вариант и нажмите «Извлечь данные»."
+                        : pageLoaded ? "Страница открылась частично. Можно извлечь доступные данные."
                         : args.HttpStatusCode >= 400 ? $"Сайт вернул HTTP {args.HttpStatusCode}."
                         : $"Не удалось загрузить страницу ({args.WebErrorStatus}).";
-                    SetPageStatus(text, false);
+                    if (!extracting || !pageLoaded) SetPageStatus(text, false);
                     openExternal.Visibility = pageLoaded ? Visibility.Collapsed : Visibility.Visible;
                 };
                 var profile = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -554,7 +563,33 @@ internal sealed partial class CatalogWindow : Window
                     null, profile, null);
                 if (completion.Task.IsCompleted) return;
                 await view.EnsureCoreWebView2Async(environment);
-                if (!completion.Task.IsCompleted) view.Source = address;
+                if (completion.Task.IsCompleted) return;
+                var core = view.CoreWebView2;
+                core.ContentLoading += (_, args) =>
+                {
+                    if (args.NavigationId == navigationId) errorPage = args.IsErrorPage;
+                };
+                core.DOMContentLoaded += async (_, args) =>
+                {
+                    var id = args.NavigationId;
+                    bool IsCurrent() => !completion.Task.IsCompleted && id == navigationId && !navigationFinished && !errorPage;
+                    if (!IsCurrent()) return;
+                    try
+                    {
+                        var readable = await view.ExecuteScriptAsync("""
+                            (() => {
+                                const status = performance.getEntriesByType('navigation')[0]?.responseStatus;
+                                return document.body !== null && !(status >= 400);
+                            })()
+                            """);
+                        if (!IsCurrent() || readable != "true" || Importers.WebUri(view.Source?.AbsoluteUri) is null)
+                            return;
+                        pageLoaded = true;
+                        SetPageStatus("Можно извлечь данные. Остальные ресурсы страницы ещё загружаются.", false);
+                    }
+                    catch (Exception ex) { System.Diagnostics.Debug.WriteLine(ex); }
+                };
+                view.Source = address;
             }
             catch (Exception ex)
             {
