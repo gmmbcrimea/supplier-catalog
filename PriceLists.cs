@@ -99,6 +99,9 @@ internal static partial class Importers
     {
         using var pdf = PdfDocument.Open(path);
         var rows = new List<Cell[]>();
+        double[]? starts = null;
+        var photoColumn = -1;
+        var hasText = false;
         foreach (var page in pdf.GetPages())
         {
             var images = page.GetImages().ToList();
@@ -109,8 +112,7 @@ internal static partial class Importers
                     lines.Add([]);
                 lines[^1].Add(word);
             }
-            double[]? starts = null;
-            var photoColumn = -1;
+            hasText |= lines.Count > 0;
             foreach (var line in lines)
             {
                 var columns = new List<(double X, string Text)>();
@@ -134,11 +136,11 @@ internal static partial class Importers
                 }
                 if (starts is null) continue;
                 var values = Enumerable.Repeat("", starts.Length).ToArray();
-                foreach (var column in columns)
+                foreach (var word in line.OrderBy(word => word.BoundingBox.Left))
                 {
-                    var index = Array.FindLastIndex(starts, x => x <= column.X + 3);
+                    var index = Array.FindLastIndex(starts, x => x <= word.BoundingBox.Left + 3);
                     index = Math.Max(0, index);
-                    values[index] = (values[index] + " " + column.Text).Trim();
+                    values[index] = (values[index] + " " + word.Text).Trim();
                 }
                 var cells = values.Select(s => new Cell(s)).ToArray();
                 if (photoColumn >= 0)
@@ -159,32 +161,39 @@ internal static partial class Importers
                 rows.Add(cells);
             }
         }
+        if (!hasText) throw new InvalidDataException("В PDF нет текстового слоя. Для импорта нужен PDF с распознанным текстом или прайс Excel.");
         yield return rows;
     }
 
     private static string Heading(string input)
     {
         var normalized = Regex.Replace(input.Trim().ToLowerInvariant().Replace('ё', 'е'), @"[\s_]+", " ");
-        if (Regex.IsMatch(normalized, @"^(наименование|название|товар|номенклатура|продукция|name|product)(\b|$)")) return "name";
-        if (Regex.IsMatch(normalized, @"^(цена|стоимость|розничная цена|оптовая цена|price)(\b|$)")) return "price";
+        if (Regex.IsMatch(normalized, @"^(наименование|название|товар|номенклатура|продукция|name|product|item name)(\b|$)")) return "name";
+        if (Regex.IsMatch(normalized, @"^(цена|стоимость|(?:розничная|оптовая|закупочная) цена|ррц|price|unit price)(\b|$)")) return "price";
         if (Regex.IsMatch(normalized, @"^(технические характеристики|характеристики|specifications|specs)(\b|$)")) return "specifications";
         if (Regex.IsMatch(normalized, @"^(описание|description)(\b|$)")) return "description";
         if (Regex.IsMatch(normalized, @"^(фото|изображение|картинка|ссылка на фото|image|photo)(\b|$)")) return "photo";
         if (Regex.IsMatch(normalized, @"^(ссылка|адрес|url|link)(\b|$)")) return "link";
         if (normalized is "валюта" or "currency") return "currency";
-        if (normalized is "артикул" or "артикул товара" or "sku" or "article" or "part number" or "mpn") return "article";
+        if (Regex.IsMatch(normalized, @"^(артикул|код товара|sku|article|part number|mpn)(\b|$)")) return "article";
         return "";
     }
 
     private static IEnumerable<Product> Products(IEnumerable<Cell[]> rows)
     {
         string[] columns = [];
+        var priceCurrency = "";
         foreach (var row in rows)
         {
             var headings = row.Select(c => Heading(c.Text)).ToArray();
             if (headings.Contains("name") && headings.Any(h => h is "price" or "link" or "description" or "specifications" or "photo" or "article"))
             {
                 columns = headings;
+                var priceIndex = Array.IndexOf(columns, "price");
+                var priceHeader = priceIndex < 0 ? "" : row[priceIndex].Text;
+                priceCurrency = Regex.IsMatch(priceHeader, @"₽|\b(?:руб|rub)\b", RegexOptions.IgnoreCase) ? "RUB"
+                    : Regex.IsMatch(priceHeader, @"€|\beur\b", RegexOptions.IgnoreCase) ? "EUR"
+                    : Regex.IsMatch(priceHeader, @"\$|\busd\b", RegexOptions.IgnoreCase) ? "USD" : "";
                 continue;
             }
             if (columns.Length == 0) continue;
@@ -195,7 +204,7 @@ internal static partial class Importers
             }
             var name = Find("name");
             var price = Find("price").Text.Trim();
-            var currency = Find("currency").Text.Trim();
+            var currency = First(Find("currency").Text.Trim(), priceCurrency);
             var photo = Find("photo");
             var link = Find("link");
             var description = Find("description").Text.Trim();
@@ -206,7 +215,8 @@ internal static partial class Importers
             var productUrl = First(link.Link, WebUri(link.Text.Trim())?.AbsoluteUri ?? "", name.Link);
             if (string.IsNullOrWhiteSpace(name.Text) || (columns.Contains("price") && price.Length == 0 &&
                 description.Length == 0 && specifications.Length == 0 && article.Length == 0 && productUrl.Length == 0 && image is null && photoUrl.Length == 0)) continue;
-            if (price.Length > 0 && currency.Length > 0 && !price.EndsWith(currency, StringComparison.OrdinalIgnoreCase))
+            if (price.Length > 0 && currency.Length > 0 && !Regex.IsMatch(price,
+                @"(?:₽|€|\$|\bруб\.?|\b[A-Z]{3})\s*$", RegexOptions.IgnoreCase))
                 price += " " + currency;
             yield return new Product { Name = name.Text.Trim(), Price = price,
                 Description = description, Specifications = specifications, Article = article, Link = productUrl, Photo = photoUrl, Picture = image };
