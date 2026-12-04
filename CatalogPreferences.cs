@@ -9,6 +9,7 @@ internal sealed class CatalogPreferences
     public string Accent { get; set; } = "system";
     public string BackgroundMotion { get; set; } = "waves";
     public string? Workbook { get; set; }
+    public bool TourSeen { get; set; }
 
     [JsonIgnore]
     private static string Path => Environment.GetEnvironmentVariable("SUPPLIER_CATALOG_TEST_WORKBOOK") is { } test

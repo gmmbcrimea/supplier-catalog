@@ -32,10 +32,10 @@ internal sealed partial class CatalogWindow
         linkLoad?.Cancel();
         var path = new TextBlock { Text = catalog.Path, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true };
         var feedback = new TextBlock { TextWrapping = TextWrapping.Wrap };
-        var body = new StackPanel { Spacing = 10, Padding = new Thickness(20, 10, 20, 16),
+        var body = new StackPanel { Spacing = 10, Padding = new Thickness(20, 10, 20, 10),
             VerticalAlignment = VerticalAlignment.Top };
         var returned = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        bool fileAction = false, switched = false;
+        bool fileAction = false, switched = false, replayTour = false;
         var back = new Button { Content = "←  Назад", CornerRadius = new CornerRadius(6) };
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(back, "Назад");
         back.Click += (_, _) => { if (!fileAction) returned.TrySetResult(); };
@@ -100,6 +100,17 @@ internal sealed partial class CatalogWindow
         }, products.Count == 0));
         if (products.Count > 0) feedback.Text = "Сохраните или удалите карточки перед сменой базы.";
         body.Children.Add(feedback);
+        body.Children.Add(FileButton("Показать обучение", () =>
+        {
+            replayTour = true;
+            returned.TrySetResult();
+            return Task.CompletedTask;
+        }, true));
+        body.Children.Add(new TextBlock
+        {
+            Text = "v" + typeof(CatalogWindow).Assembly.GetName().Version!.ToString(3),
+            FontSize = 9, Opacity = .65, HorizontalAlignment = HorizontalAlignment.Left
+        });
 
         void ChangeAppearance()
         {
@@ -134,6 +145,7 @@ internal sealed partial class CatalogWindow
         scroll.UpdateLayout();
         scroll.ChangeView(null, previousOffset, null, true);
         QueueResize();
+        if (replayTour) DispatcherQueue.TryEnqueue(StartTour);
         if (!switched && products.Count == 0 && url.Text.Length > 0) QueueLinkLoad();
     }
 

@@ -113,6 +113,15 @@ internal sealed partial class CatalogWindow : Window
         add.Children.Add(save);
         add.Children.Add(manual);
         actions.Children.Add(add);
+        AddTourStep(addSupplier, "Новый поставщик", "Введите название поставщика, и приложение добавит для него лист в книге.");
+        AddTourStep(supplier, "Куда записать товар", "Выберите поставщика, на лист которого нужно записать товар.");
+        AddTourStep(openExcel, "Книга каталога", "Откройте текущую книгу, чтобы посмотреть уже сохранённые позиции.");
+        AddTourStep(settings, "Оформление и база", "Выберите тему, акцент и эффект фона. Здесь же можно подключить другую книгу или сохранить копию текущей.");
+        AddTourStep(url, "Импорт по ссылке", "Вставьте адрес страницы товара. Как только приложение прочитает данные, появится карточка для проверки.");
+        AddTourStep(browserButton, "Просмотр страницы", "Откройте товар во встроенном браузере и извлеките данные с загруженной страницы.");
+        AddTourStep(import, "Импорт из файла", "Откройте прайс Word, Excel или PDF. Можно также перетащить файл из Проводника прямо в окно.");
+        AddTourStep(save, "Запись товара", "Сверьте название, цену и характеристики. Нажмите «Добавить в базу», чтобы сохранить карточку в Excel.");
+        AddTourStep(manual, "Ручной ввод", "Создайте пустую карточку без сайта или прайса. Если товар уже загружен, кнопка переведёт курсор в его поля.");
         page.Children.Add(actions);
         page.Children.Add(lockWarning);
         page.Children.Add(status);
@@ -146,7 +155,12 @@ internal sealed partial class CatalogWindow : Window
         url.TextChanged += (_, _) => QueueLinkLoad();
         supplier.SelectionChanged += (_, _) => QueueLinkLoad();
         Closed += (_, _) => { linkLoad?.Cancel(); resizeTimer?.Stop(); ambient.Dispose(); StopWorkbookMonitor(); };
-        root.Loaded += (_, _) => { QueueResize(); StartWorkbookMonitor(); };
+        root.Loaded += (_, _) =>
+        {
+            QueueResize();
+            StartWorkbookMonitor();
+            if (!preferences.TourSeen) DispatcherQueue.TryEnqueue(StartTour);
+        };
         page.SizeChanged += (_, _) => QueueResize();
         try { Refresh(); }
         catch (Exception ex) { Show(ex.Message, InfoBarSeverity.Error); }
@@ -267,7 +281,7 @@ internal sealed partial class CatalogWindow : Window
 
     private async Task RunCommand(Func<Task> command)
     {
-        if (busy) return;
+        if (busy || tourOverlay is not null) return;
         busy = true;
         UpdateControls();
         try { await command(); }
@@ -444,7 +458,7 @@ internal sealed partial class CatalogWindow : Window
 
     private void OnPriceDragOver(object sender, DragEventArgs args)
     {
-        if (busy || !ReferenceEquals(scroll.Content, page) || !args.DataView.Contains(StandardDataFormats.StorageItems)) return;
+        if (busy || tourOverlay is not null || !ReferenceEquals(scroll.Content, page) || !args.DataView.Contains(StandardDataFormats.StorageItems)) return;
         args.AcceptedOperation = DataPackageOperation.Copy;
         args.DragUIOverride.Caption = "Импортировать прайс";
         args.Handled = true;
@@ -452,7 +466,7 @@ internal sealed partial class CatalogWindow : Window
 
     private async void OnPriceDrop(object sender, DragEventArgs args)
     {
-        if (busy || !ReferenceEquals(scroll.Content, page) || !args.DataView.Contains(StandardDataFormats.StorageItems)) return;
+        if (busy || tourOverlay is not null || !ReferenceEquals(scroll.Content, page) || !args.DataView.Contains(StandardDataFormats.StorageItems)) return;
         args.Handled = true;
         var deferral = args.GetDeferral();
         string[] paths = [];
