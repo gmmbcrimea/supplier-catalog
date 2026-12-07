@@ -10,6 +10,7 @@ internal static partial class Importers
     private static readonly SemaphoreSlim BrowserSlot = new(1, 1);
     private static readonly Regex SpecificationsControlName = new(SpecificationHeading, RegexOptions.IgnoreCase);
     private sealed class BrowserProductException(string message) : InvalidOperationException(message);
+    private sealed class BrowserNodeMissingException() : InvalidOperationException(BrowserDependencyMessage);
     internal const string BrowserDependencyMessage =
         "Для автоматического импорта через Edge нужен Node.js x64 версии 20 или новее. " +
         "Установите его с https://nodejs.org/download или воспользуйтесь кнопкой с глобусом.";
@@ -96,7 +97,7 @@ internal static partial class Importers
         var path = Environment.GetEnvironmentVariable(variable) ??
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "nodejs", "node.exe");
         if (!Path.IsPathFullyQualified(path) || !File.Exists(path) || FileVersionInfo.GetVersionInfo(path).FileMajorPart < 20)
-            throw new BrowserProductException(BrowserDependencyMessage);
+            throw new BrowserNodeMissingException();
         Environment.SetEnvironmentVariable(variable, path);
     }
 

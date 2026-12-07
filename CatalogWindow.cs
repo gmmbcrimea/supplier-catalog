@@ -734,20 +734,79 @@ internal sealed partial class CatalogWindow : Window
         var panel = new Border { CornerRadius = new CornerRadius(8), BorderThickness = new Thickness(1),
             BorderBrush = new SolidColorBrush(Windows.UI.Color.FromArgb(110, 128, 128, 128)), Child = fields };
         fields.Children.Add(Field("Товар", product.Name, text => product.Name = text, imported));
-        fields.Children.Add(Field("Артикул", product.Article, text => product.Article = text, imported));
-        fields.Children.Add(Field("Ссылка на товар", product.Link, text => product.Link = text, imported));
+        var photoRow = new Grid { ColumnSpacing = 12 };
+        photoRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(120) });
+        photoRow.ColumnDefinitions.Add(new ColumnDefinition());
+        var details = new StackPanel { Spacing = 8 };
+        details.Children.Add(Field("Артикул", product.Article, text => product.Article = text, imported));
+        details.Children.Add(Field("Цена с валютой", product.Price, text => product.Price = text, imported));
+        var photoLink = Field("Ссылка на фото", product.Photo, text => product.Photo = text, imported);
+        details.Children.Add(photoLink);
+        Grid.SetColumn(details, 1);
+        photoRow.Children.Add(details);
+        var photo = new TextBlock { Text = product.Picture is null ? "Нет фото" : "Фото из прайса",
+            TextWrapping = TextWrapping.Wrap, TextAlignment = TextAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(6) };
+        var preview = new Image { Stretch = Stretch.Uniform, Visibility = Visibility.Collapsed };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(preview, "Предпросмотр фото товара");
+        var photoTile = new Grid();
+        photoTile.RowDefinitions.Add(new RowDefinition());
+        photoTile.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        photoTile.Children.Add(photo);
+        photoTile.Children.Add(preview);
+        var transparentWhite = new CheckBox { Content = "Без белого", FontSize = 12, MinWidth = 0 };
+        ToolTipService.SetToolTip(transparentWhite, "Сделать белый цвет прозрачным в предпросмотре");
+        Grid.SetRow(transparentWhite, 1);
+        photoTile.Children.Add(transparentWhite);
+        photoRow.Children.Add(new Border { CornerRadius = new CornerRadius(6), BorderThickness = new Thickness(1),
+            BorderBrush = panel.BorderBrush, Padding = new Thickness(4), Child = photoTile });
+        fields.Children.Add(photoRow);
         fields.Children.Add(Field("Описание", product.Description, text => product.Description = text, imported, true));
         fields.Children.Add(Field("Технические характеристики", product.Specifications, text => product.Specifications = text, imported, true));
-        fields.Children.Add(Field("Цена с валютой", product.Price, text => product.Price = text, imported));
-        fields.Children.Add(Field("Ссылка на фото", product.Photo, text => product.Photo = text, imported));
-        var photo = new TextBlock { Text = product.Picture is null ? "Файл фото не выбран" : "Фото из прайса", TextWrapping = TextWrapping.Wrap };
-        fields.Children.Add(photo);
-        var preview = new Image { Width = 160, Height = 100, Stretch = Stretch.Uniform,
-            HorizontalAlignment = HorizontalAlignment.Left, Visibility = Visibility.Collapsed };
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(preview, "Предпросмотр фото товара");
-        fields.Children.Add(preview);
-        if (product.Picture is { Length: > 0 } initialPicture)
-            _ = ShowPhotoPreview(preview, initialPicture);
+        fields.Children.Add(Field("Ссылка на товар", product.Link, text => product.Link = text, imported));
+        preview.ImageOpened += (_, _) => photo.Visibility = Visibility.Collapsed;
+        preview.ImageFailed += (_, _) =>
+        {
+            preview.Visibility = Visibility.Collapsed;
+            photo.Visibility = Visibility.Visible;
+        };
+        var previewRevision = 0;
+        string? cachedPhotoLink = null;
+        byte[]? cachedPhoto = null;
+        async Task RefreshPhotoPreview()
+        {
+            var revision = ++previewRevision;
+            var address = Importers.WebUri(product.Photo.Trim());
+            photo.Visibility = Visibility.Visible;
+            preview.Source = null;
+            preview.Visibility = Visibility.Collapsed;
+            var removeWhite = transparentWhite.IsChecked == true;
+            var bytes = product.Picture;
+            if (bytes is null && address is not null && removeWhite)
+            {
+                if (cachedPhotoLink != address.AbsoluteUri || cachedPhoto is null)
+                {
+                    var downloaded = await Importers.DownloadPhoto(address);
+                    if (revision != previewRevision) return;
+                    cachedPhotoLink = address.AbsoluteUri;
+                    cachedPhoto = downloaded;
+                }
+                bytes = cachedPhoto;
+            }
+            if (bytes is { Length: > 0 })
+            {
+                await ShowPhotoPreview(preview, bytes, removeWhite, () => revision == previewRevision);
+            }
+            else if (address is not null && !removeWhite)
+            {
+                preview.Source = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(address) { DecodePixelWidth = 240 };
+                preview.Visibility = Visibility.Visible;
+            }
+        }
+        photoLink.LostFocus += async (_, _) => await RefreshPhotoPreview();
+        transparentWhite.Checked += async (_, _) => await RefreshPhotoPreview();
+        transparentWhite.Unchecked += async (_, _) => await RefreshPhotoPreview();
+        _ = RefreshPhotoPreview();
         fields.Children.Add(Row(Button("Выбрать фото", async () =>
         {
             var path = await Pick(".png", ".jpg", ".jpeg");
@@ -755,7 +814,7 @@ internal sealed partial class CatalogWindow : Window
             if (new FileInfo(path).Length > 10_000_000) throw new InvalidOperationException("Максимальный размер фото — 10 МБ.");
             product.Picture = await File.ReadAllBytesAsync(path);
             photo.Text = Path.GetFileName(path);
-            await ShowPhotoPreview(preview, product.Picture);
+            await RefreshPhotoPreview();
         }), Button("Удалить карточку", () =>
         {
             RemoveCard(product, panel);
@@ -766,15 +825,21 @@ internal sealed partial class CatalogWindow : Window
         return panel;
     }
 
-    private static async Task ShowPhotoPreview(Image preview, byte[] bytes)
+    private static async Task ShowPhotoPreview(Image preview, byte[] bytes, bool removeWhite, Func<bool> isCurrent)
     {
         preview.Visibility = Visibility.Collapsed;
         try
         {
+            if (removeWhite)
+            {
+                bytes = await Task.Run(() => TransparentWhitePreview(bytes));
+                if (!isCurrent() || bytes.Length == 0) return;
+            }
             using var source = new MemoryStream(bytes, writable: false);
             var bitmap = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage { DecodePixelWidth = 240 };
             using var stream = source.AsRandomAccessStream();
             await bitmap.SetSourceAsync(stream);
+            if (!isCurrent()) return;
             preview.Source = bitmap;
             preview.Visibility = Visibility.Visible;
         }
@@ -782,6 +847,31 @@ internal sealed partial class CatalogWindow : Window
         {
             System.Diagnostics.Debug.WriteLine(ex);
         }
+    }
+
+    private static byte[] TransparentWhitePreview(byte[] bytes)
+    {
+        using var data = SkiaSharp.SKData.CreateCopy(bytes);
+        using var codec = SkiaSharp.SKCodec.Create(data);
+        if (codec is null || (long)codec.Info.Width * codec.Info.Height > 24_000_000) return [];
+        using var original = SkiaSharp.SKBitmap.Decode(codec);
+        if (original is null) return [];
+        var scale = Math.Min(1, 240.0 / Math.Max(original.Width, original.Height));
+        var info = new SkiaSharp.SKImageInfo(Math.Max(1, (int)Math.Round(original.Width * scale)),
+            Math.Max(1, (int)Math.Round(original.Height * scale)), SkiaSharp.SKColorType.Rgba8888,
+            SkiaSharp.SKAlphaType.Unpremul);
+        using var thumbnail = original.Resize(info, new SkiaSharp.SKSamplingOptions(SkiaSharp.SKFilterMode.Linear));
+        if (thumbnail is null) return [];
+        var pixels = thumbnail.Pixels;
+        for (var index = 0; index < pixels.Length; index++)
+        {
+            var pixel = pixels[index];
+            if (pixel.Red == 255 && pixel.Green == 255 && pixel.Blue == 255)
+                pixels[index] = SkiaSharp.SKColors.Transparent;
+        }
+        thumbnail.Pixels = pixels;
+        using var png = thumbnail.Encode(SkiaSharp.SKEncodedImageFormat.Png, 100);
+        return png?.ToArray() ?? [];
     }
 
     private void RemoveCard(Product product, Border panel)

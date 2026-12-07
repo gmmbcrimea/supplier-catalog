@@ -81,6 +81,17 @@ internal static partial class Importers
         {
             return await FromBrowser(WebUri(input)!, input, initial, priceOnly, cancellationToken);
         }
+        catch (BrowserNodeMissingException) when (initial is not null)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var missing = string.IsNullOrWhiteSpace(initial.Price)
+                ? (priceOnly || !string.IsNullOrWhiteSpace(initial.Specifications)
+                    ? "цена" : "цена и характеристики")
+                : "характеристики";
+            initial.ImportNotice = $"Карточка загружена. Не удалось получить: {missing}. " +
+                "Карточку можно сохранить или попробовать извлечь недостающие данные через кнопку с глобусом.";
+            return initial;
+        }
         catch (BrowserProductException ex) when (initial is not null)
         {
             initial.ImportNotice = ex.Message;
