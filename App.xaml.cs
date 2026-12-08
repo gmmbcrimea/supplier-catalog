@@ -45,10 +45,38 @@ public partial class App : Application
             Exit();
             return;
         }
-        var catalogWindow = new CatalogWindow();
+        var testWorkbook = Environment.GetEnvironmentVariable("SUPPLIER_CATALOG_TEST_WORKBOOK");
+        LaunchWarningWindow? warningWindow = null;
+        Task<bool> Confirm(string message, string launch)
+        {
+            warningWindow ??= new LaunchWarningWindow();
+            return warningWindow.ShowWarning(message, launch);
+        }
+        var sharedLaunch = await SharedLaunchGuard.ConfirmLaunch(testWorkbook is null
+            ? InstallationLayout.Root : Path.GetDirectoryName(Path.GetFullPath(testWorkbook))!, Confirm);
+        if (sharedLaunch is null)
+        {
+            warningWindow?.Dismiss();
+            runningInstance.Dispose();
+            Exit();
+            return;
+        }
+        CatalogWindow catalogWindow;
+        try { catalogWindow = new CatalogWindow(); }
+        catch
+        {
+            sharedLaunch.Dispose();
+            runningInstance.Dispose();
+            throw;
+        }
         window = catalogWindow;
-        catalogWindow.Closed += (_, _) => runningInstance.Dispose();
+        catalogWindow.Closed += (_, _) =>
+        {
+            sharedLaunch.Dispose();
+            runningInstance.Dispose();
+        };
         window.Activate();
+        warningWindow?.Dismiss();
         runningInstance.Listen(BringWindowForward);
         catalogWindow.StartUpdateCheck();
     }

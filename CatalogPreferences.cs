@@ -15,6 +15,8 @@ internal sealed class CatalogPreferences
     [JsonIgnore]
     public bool TourSeenHere => TourSeen && string.Equals(TourComputer, ComputerStamp.Value, StringComparison.Ordinal);
 
+    internal static string ThisComputerStamp => ComputerStamp.Value;
+
     private static readonly Lazy<string> ComputerStamp = new(() =>
     {
         string? identity = null;
