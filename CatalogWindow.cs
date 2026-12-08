@@ -14,6 +14,8 @@ internal sealed partial class CatalogWindow : Window
     private Catalog catalog;
     private readonly CatalogPreferences preferences = CatalogPreferences.Load();
     private static readonly string[] PriceExtensions = [".xlsx", ".xls", ".docx", ".doc", ".pdf"];
+    private static readonly string[] PhotoExtensions = [".png", ".jpg", ".jpeg"];
+    private (Border Card, Border Tile, Border Hint, Func<string, Task> Load)? manualPhotoDrop;
     private readonly ComboBox supplier = new() { PlaceholderText = "Выберите поставщика", HorizontalAlignment = HorizontalAlignment.Stretch };
     private readonly TextBox url = new() { Header = "Ссылка на товар", PlaceholderText = "https://…" };
     private readonly StackPanel cards = new() { Spacing = 16 };
@@ -145,6 +147,7 @@ internal sealed partial class CatalogWindow : Window
         root.AllowDrop = true;
         root.AddHandler(UIElement.DragOverEvent, new DragEventHandler(OnPriceDragOver), true);
         root.AddHandler(UIElement.DropEvent, new DragEventHandler(OnPriceDrop), true);
+        root.DragLeave += (_, _) => HidePhotoDropHint();
         root.AddHandler(UIElement.PointerMovedEvent, new Microsoft.UI.Xaml.Input.PointerEventHandler((_, args) =>
         {
             var position = args.GetCurrentPoint(root).Position;
@@ -683,13 +686,16 @@ internal sealed partial class CatalogWindow : Window
     {
         if (busy || tourOverlay is not null || !ReferenceEquals(scroll.Content, page) || !args.DataView.Contains(StandardDataFormats.StorageItems)) return;
         args.AcceptedOperation = DataPackageOperation.Copy;
-        args.DragUIOverride.Caption = "Импортировать прайс";
+        if (manualPhotoDrop is { } photo) photo.Hint.Visibility = Visibility.Visible;
+        args.DragUIOverride.Caption = IsOverPhotoTile(args) ? "Поместите фото сюда" : "Импортировать прайс";
         args.Handled = true;
     }
 
     private async void OnPriceDrop(object sender, DragEventArgs args)
     {
+        HidePhotoDropHint();
         if (busy || tourOverlay is not null || !ReferenceEquals(scroll.Content, page) || !args.DataView.Contains(StandardDataFormats.StorageItems)) return;
+        var photoTarget = IsOverPhotoTile(args) ? manualPhotoDrop : null;
         args.Handled = true;
         var deferral = args.GetDeferral();
         string[] paths = [];
@@ -697,7 +703,6 @@ internal sealed partial class CatalogWindow : Window
         {
             paths = (await args.DataView.GetStorageItemsAsync()).OfType<StorageFile>()
                 .Select(file => file.Path)
-                .Where(path => PriceExtensions.Contains(Path.GetExtension(path), StringComparer.OrdinalIgnoreCase))
                 .ToArray();
         }
         catch (Exception ex)
@@ -709,13 +714,36 @@ internal sealed partial class CatalogWindow : Window
 
         await RunCommand(async () =>
         {
+            if (photoTarget is { } photo && manualPhotoDrop?.Card == photo.Card)
+            {
+                var image = paths.FirstOrDefault(path => PhotoExtensions.Contains(Path.GetExtension(path), StringComparer.OrdinalIgnoreCase));
+                if (image is not null)
+                {
+                    await photo.Load(image);
+                    return;
+                }
+            }
+            paths = paths.Where(path => PriceExtensions.Contains(Path.GetExtension(path), StringComparer.OrdinalIgnoreCase)).ToArray();
             if (paths.Length == 0)
             {
-                Show("Перетащите прайс в формате XLS, XLSX, DOC, DOCX или PDF.", InfoBarSeverity.Warning);
+                Show(photoTarget is not null ? "Перетащите фото в формате PNG или JPEG."
+                    : "Перетащите прайс в формате XLS, XLSX, DOC, DOCX или PDF.", InfoBarSeverity.Warning);
                 return;
             }
             if (Selected()) await ImportPrice(paths);
         });
+    }
+
+    private void HidePhotoDropHint()
+    {
+        if (manualPhotoDrop is { } photo) photo.Hint.Visibility = Visibility.Collapsed;
+    }
+
+    private bool IsOverPhotoTile(DragEventArgs args)
+    {
+        if (manualPhotoDrop is not { } photo) return false;
+        var point = args.GetPosition(photo.Tile);
+        return point.X >= 0 && point.Y >= 0 && point.X < photo.Tile.ActualWidth && point.Y < photo.Tile.ActualHeight;
     }
 
     private async Task ImportPrice(params string[] paths)
@@ -758,8 +786,9 @@ internal sealed partial class CatalogWindow : Window
         ToolTipService.SetToolTip(transparentWhite, "Сделать белый цвет прозрачным в предпросмотре");
         Grid.SetRow(transparentWhite, 1);
         photoTile.Children.Add(transparentWhite);
-        photoRow.Children.Add(new Border { CornerRadius = new CornerRadius(6), BorderThickness = new Thickness(1),
-            BorderBrush = panel.BorderBrush, Padding = new Thickness(4), Child = photoTile });
+        var tile = new Border { CornerRadius = new CornerRadius(6), BorderThickness = new Thickness(1),
+            BorderBrush = panel.BorderBrush, Padding = new Thickness(4), Child = photoTile };
+        photoRow.Children.Add(tile);
         fields.Children.Add(photoRow);
         fields.Children.Add(Field("Описание", product.Description, text => product.Description = text, imported, true));
         fields.Children.Add(Field("Технические характеристики", product.Specifications, text => product.Specifications = text, imported, true));
@@ -807,14 +836,31 @@ internal sealed partial class CatalogWindow : Window
         transparentWhite.Checked += async (_, _) => await RefreshPhotoPreview();
         transparentWhite.Unchecked += async (_, _) => await RefreshPhotoPreview();
         _ = RefreshPhotoPreview();
-        fields.Children.Add(Row(Button("Выбрать фото", async () =>
+        async Task LoadPhoto(string path)
         {
-            var path = await Pick(".png", ".jpg", ".jpeg");
-            if (path is null) return;
             if (new FileInfo(path).Length > 10_000_000) throw new InvalidOperationException("Максимальный размер фото — 10 МБ.");
             product.Picture = await File.ReadAllBytesAsync(path);
             photo.Text = Path.GetFileName(path);
             await RefreshPhotoPreview();
+        }
+        if (!imported)
+        {
+            var prompt = new StackPanel { Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
+            prompt.Children.Add(ImportIcon());
+            prompt.Children.Add(new TextBlock { Text = "Поместите фото сюда", TextAlignment = TextAlignment.Center,
+                TextWrapping = TextWrapping.Wrap, FontSize = 12,
+                Foreground = new SolidColorBrush(Microsoft.UI.Colors.White) });
+            var hint = new Border { CornerRadius = new CornerRadius(6), Padding = new Thickness(6),
+                Background = new SolidColorBrush(Windows.UI.Color.FromArgb(245, 24, 38, 51)),
+                IsHitTestVisible = false, Visibility = Visibility.Collapsed, Child = prompt };
+            Grid.SetRowSpan(hint, 2);
+            photoTile.Children.Add(hint);
+            manualPhotoDrop = (panel, tile, hint, LoadPhoto);
+        }
+        fields.Children.Add(Row(Button("Выбрать фото", async () =>
+        {
+            var path = await Pick(PhotoExtensions);
+            if (path is not null) await LoadPhoto(path);
         }), Button("Удалить карточку", () =>
         {
             RemoveCard(product, panel);
@@ -878,6 +924,7 @@ internal sealed partial class CatalogWindow : Window
     {
         products.Remove(product);
         priceCards.Remove(product);
+        if (manualPhotoDrop?.Card == panel) manualPhotoDrop = null;
         if (manualDraft?.Product == product) manualDraft = null;
         if (webDraft?.Product == product) webDraft = null;
         cards.Children.Remove(panel);
@@ -951,6 +998,7 @@ internal sealed partial class CatalogWindow : Window
             products.Clear();
             priceCards.Clear();
             manualDraft = null;
+            manualPhotoDrop = null;
             webDraft = null;
             url.Text = "";
             Show(missing == 0 ? $"Записано товаров: {snapshot.Length}."
