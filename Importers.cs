@@ -186,6 +186,8 @@ internal static partial class Importers
             return "";
         }
 
+        var heading = doc.DocumentNode.Descendants("h1").FirstOrDefault(node =>
+            !node.Ancestors().Any(parent => parent.Name is "header" or "nav" or "footer"));
         Product? product = null;
         var productMarkup = false;
         var manufacturerPartNumber = "";
@@ -199,6 +201,13 @@ internal static partial class Importers
                 foreach (var entry in Walk(data.RootElement))
                 {
                     if (!IsProduct(entry)) continue;
+                    var name = Clean(Value(Get(entry, "name")));
+                    var declared = Value(Get(entry, "url"));
+                    if (declared.Length > 0 && Uri.TryCreate(address, declared, out var itemUrl) &&
+                        (!itemUrl.IdnHost.Equals(address.IdnHost, StringComparison.OrdinalIgnoreCase) ||
+                         itemUrl.AbsolutePath.TrimEnd('/') != address.AbsolutePath.TrimEnd('/'))) continue;
+                    if (declared.Length == 0 && heading is not null &&
+                        !name.Equals(Clean(heading.InnerText), StringComparison.OrdinalIgnoreCase)) continue;
                     productMarkup = true;
                     var offer = Get(entry, "offers");
                     if (offer.ValueKind == JsonValueKind.Array) offer = offer.EnumerateArray().FirstOrDefault();
@@ -220,7 +229,8 @@ internal static partial class Importers
                             Specification("Размер", Value(Get(entry, "size")), "")
                         }.Where(spec => spec.Length > 0)),
                         Price = (price + " " + (price.Length > 0 ? currency : "")).Trim(),
-                        Photo = ImageValue(Get(entry, "image"))
+                        Photo = ImageValue(Get(entry, "image")),
+                        Photos = ImageValues(Get(entry, "image")).ToArray()
                     };
                     manufacturerPartNumber = Clean(Value(Get(entry, "mpn")));
                     break;
@@ -232,8 +242,6 @@ internal static partial class Importers
 
         product ??= new Product();
         product.Link = original;
-        var heading = doc.DocumentNode.Descendants("h1").FirstOrDefault(node =>
-            !node.Ancestors().Any(parent => parent.Name is "header" or "nav" or "footer"));
         product.Name = First(product.Name, Clean(heading?.InnerText ?? ""), Meta("name"),
             Meta("og:title", "twitter:title"),
             Clean(doc.DocumentNode.SelectSingleNode("//title")?.InnerText ?? ""));
@@ -269,13 +277,40 @@ internal static partial class Importers
         var priceText = Meta("product:price:amount", "og:price:amount", "price");
         if (priceText.Length > 0 && !(unavailableWithoutPrice && IsZeroPrice(priceText)))
             product.Price = First(product.Price, (priceText + " " + Meta("product:price:currency", "og:price:currency", "priceCurrency")).Trim());
-        var imageNode = doc.DocumentNode.SelectSingleNode("//img[@itemprop='image']") ??
+        var scope = heading?.Ancestors().FirstOrDefault(node =>
+            node.GetAttributeValue("itemtype", "").TrimEnd('/').EndsWith("schema.org/Product", StringComparison.OrdinalIgnoreCase) ||
+            node.GetClasses().Any(name => name is "product-card" or "product-detail" or "product-page" or "card-page"));
+        var gallery = scope?.Descendants().FirstOrDefault(node =>
+            node.GetClasses().Any(name => name is "product-gallery" or "product-card__gallery" or
+                "product-card-top__gallery" or "product-detail__gallery") &&
+            !node.Ancestors().TakeWhile(parent => parent != scope).Any(parent =>
+                parent.GetClasses().Any(name => name.Contains("related", StringComparison.OrdinalIgnoreCase) ||
+                    name.Contains("similar", StringComparison.OrdinalIgnoreCase) ||
+                    name.Contains("recommend", StringComparison.OrdinalIgnoreCase))));
+        if (IsSite(address, "detmir.ru"))
+            gallery ??= doc.DocumentNode.SelectSingleNode("//*[@data-testid='dti-product-gallery']");
+        var imageNode = gallery?.SelectSingleNode(".//img") ?? scope?.SelectSingleNode(".//img[@itemprop='image']") ??
             (IsSite(address, "pollet.ru") ? doc.DocumentNode.SelectSingleNode("//img[@id='mainImage']") : null);
         ApplyStoreFields(doc, address, product, ref imageNode);
         var photo = First(product.Photo, Meta("og:image", "twitter:image", "image"),
             imageNode?.GetAttributeValue("data-src", "") ?? "", imageNode?.GetAttributeValue("src", "") ?? "");
-        product.Photo = photo.Length > 0 && Uri.TryCreate(address, HtmlEntity.DeEntitize(photo), out var resolved)
-            ? WebUri(resolved.AbsoluteUri)?.AbsoluteUri ?? "" : "";
+        var galleryPhotos = gallery?.Descendants("img").Select(node => First(
+            node.GetAttributeValue("data-full", ""), node.GetAttributeValue("data-src", ""), node.GetAttributeValue("src", ""))) ?? [];
+        if (IsSite(address, "alensio.ru"))
+        {
+            var alensioPhotos = AlensioPhotos(doc).ToArray();
+            if (alensioPhotos.Length > 0)
+            {
+                photo = alensioPhotos[0];
+                galleryPhotos = alensioPhotos;
+                product.Photos = [];
+            }
+        }
+        if (IsSite(address, "pollet.ru") && doc.GetElementbyId("lightSlider") is { } slider)
+            galleryPhotos = galleryPhotos.Concat(slider.SelectNodes(".//li/a[@href]")?
+                .Select(link => link.GetAttributeValue("href", "")) ?? []);
+        product.Photos = ResolveProductPhotos(address, new[] { photo }.Concat(product.Photos).Concat(galleryPhotos));
+        product.Photo = product.Photos.FirstOrDefault() ?? "";
         var hasProductDetails = productMarkup || Meta("og:type").StartsWith("product", StringComparison.OrdinalIgnoreCase) ||
             doc.DocumentNode.SelectSingleNode("//*[@itemscope and contains(@itemtype,'schema.org/Product')]") is not null ||
             product.Specifications.Length > 0 || product.Article.Length > 0 || product.Price.Length > 0;
@@ -286,6 +321,40 @@ internal static partial class Importers
             throw new IncompleteProductPageException();
         return product;
     }
+
+    internal static string[] ResolveProductPhotos(Uri address, IEnumerable<string> sources) => sources
+        .Where(source => !string.IsNullOrWhiteSpace(source))
+        .Select(source => Uri.TryCreate(address, HtmlEntity.DeEntitize(source.Trim()), out var uri)
+            ? WebUri(uri.AbsoluteUri)?.AbsoluteUri : null)
+        .OfType<string>().Distinct(StringComparer.Ordinal).ToArray();
+
+    private static IEnumerable<string> AlensioPhotos(HtmlDocument document)
+    {
+        var slider = document.DocumentNode.SelectSingleNode(
+            "//div[contains(concat(' ',normalize-space(@class),' '),' product-info ')]" +
+            "//div[contains(concat(' ',normalize-space(@class),' '),' bx_item_slider ')]");
+        if (slider is null) yield break;
+        foreach (var image in slider.Descendants("img").Where(node => node.GetClasses().Contains("res-img")))
+        {
+            var source = First(image.GetAttributeValue("fullsize", ""), image.GetAttributeValue("src", ""));
+            var parts = source.Split('/');
+            if (parts.Length == 7 && parts[1] == "upload" && parts[2] == "resize_cache" &&
+                parts[5] == "228_228_1")
+                source = $"/upload/{parts[3]}/{parts[4]}/{parts[6]}";
+            if (source.Length > 0) yield return source;
+        }
+        var thumbnails = slider.SelectNodes(
+            ".//div[contains(concat(' ',normalize-space(@class),' '),' bx_slider_conteiner ')]" +
+            "//*[@rel='product_fancy_link' and @href]");
+        if (thumbnails is null) yield break;
+        foreach (var thumbnail in thumbnails)
+            yield return thumbnail.GetAttributeValue("href", "");
+    }
+
+    private static IEnumerable<string> ImageValues(JsonElement element) =>
+        element.ValueKind == JsonValueKind.Array
+            ? element.EnumerateArray().SelectMany(ImageValues)
+            : [ImageValue(element)];
 
     private static IEnumerable<string> SiteSpecifications(HtmlDocument doc, Uri address, Product product)
     {

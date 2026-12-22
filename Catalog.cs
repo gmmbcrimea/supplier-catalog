@@ -13,6 +13,7 @@ internal sealed class Product
     public string Specifications { get; set; } = "";
     public string Price { get; set; } = "";
     public string Photo { get; set; } = "";
+    public string[] Photos { get; set; } = [];
     public byte[]? Picture { get; set; }
     internal string ImportNotice { get; set; } = "";
     public Product Copy() => (Product)MemberwiseClone();
@@ -320,13 +321,14 @@ internal sealed partial class Catalog
             NumberStyles.AllowDecimalPoint | NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out value);
     }
 
-    private void Save(XLWorkbook book)
+    private void Save(XLWorkbook book, Action? beforeReplace = null)
     {
         Directory.CreateDirectory(System.IO.Path.GetDirectoryName(Path)!);
         var temp = Path + "." + Guid.NewGuid().ToString("N") + ".xlsx";
         try
         {
             book.SaveAs(temp);
+            beforeReplace?.Invoke();
             try { File.Move(temp, Path, true); }
             catch (IOException ex) when (IsSharingViolation(ex)) { throw new WorkbookInUseException(ex); }
             catch (UnauthorizedAccessException ex) when (IsWorkbookLocked()) { throw new WorkbookInUseException(ex); }

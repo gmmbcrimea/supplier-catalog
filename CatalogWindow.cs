@@ -170,15 +170,26 @@ internal sealed partial class CatalogWindow : Window
         url.TextChanged += (_, _) => QueueLinkLoad();
         supplier.SelectionChanged += (_, _) => QueueLinkLoad();
         Closed += (_, _) => { linkLoad?.Cancel(); priceRefresh?.Cancel(); resizeTimer?.Stop(); ambient.Dispose(); StopWorkbookMonitor(); };
-        root.Loaded += (_, _) =>
+        root.Loaded += async (_, _) =>
         {
             QueueResize();
             StartWorkbookMonitor();
+            await RunCommand(async () =>
+            {
+                try
+                {
+                    var result = await Task.Run(catalog.MergeConflictCopies);
+                    if (result.Copies > 0)
+                    {
+                        Show($"Объединено копий книги: {result.Copies}. Добавлено строк: {result.Rows}. Перенесено в архив: {result.Archived}.",
+                            result.Archived == result.Copies ? InfoBarSeverity.Success : InfoBarSeverity.Warning);
+                    }
+                }
+                finally { Refresh(); }
+            });
             if (!preferences.TourSeenHere) DispatcherQueue.TryEnqueue(StartTour);
         };
         page.SizeChanged += (_, _) => QueueResize();
-        try { Refresh(); }
-        catch (Exception ex) { Show(ex.Message, InfoBarSeverity.Error); }
         UpdateControls();
     }
 
@@ -620,8 +631,15 @@ internal sealed partial class CatalogWindow : Window
             {
                 extracting = true;
                 SetPageStatus("Извлекаю данные товара…", true);
+                bool IsCurrent() => !completion.Task.IsCompleted && pageLoaded && currentNavigation == navigationId;
+                if (DnsProductId(address) is { } dnsId)
+                {
+                    var product = await ExtractDnsProduct(view, current, dnsId, IsCurrent);
+                    if (IsCurrent()) completion.TrySetResult(product);
+                    return;
+                }
                 var json = await view.ExecuteScriptAsync("document.documentElement.outerHTML.slice(0, 6000000)");
-                if (completion.Task.IsCompleted || !pageLoaded || currentNavigation != navigationId) return;
+                if (!IsCurrent()) return;
                 var html = System.Text.Json.JsonSerializer.Deserialize<string>(json) ?? "";
                 completion.TrySetResult(Importers.ParseHtml(html, current, current.AbsoluteUri));
             }
@@ -831,6 +849,42 @@ internal sealed partial class CatalogWindow : Window
                 preview.Source = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(address) { DecodePixelWidth = 240 };
                 preview.Visibility = Visibility.Visible;
             }
+        }
+        var choices = product.Photos;
+        if (choices.Length > 1)
+        {
+            var index = Math.Max(0, Array.IndexOf(choices, product.Photo));
+            void AddPhotoArrow(int direction, string glyph, string label, HorizontalAlignment alignment)
+            {
+                var button = new Button
+                {
+                    Content = new FontIcon { Glyph = glyph, FontSize = 14,
+                        Foreground = new SolidColorBrush(Microsoft.UI.Colors.White) },
+                    Width = 30, Height = 30, MinWidth = 0, MinHeight = 0,
+                    Padding = new Thickness(0), CornerRadius = new CornerRadius(15),
+                    BorderThickness = new Thickness(2),
+                    BorderBrush = new SolidColorBrush(Microsoft.UI.Colors.White),
+                    Background = new SolidColorBrush(Windows.UI.Color.FromArgb(245, 27, 27, 27)),
+                    HorizontalAlignment = alignment, VerticalAlignment = VerticalAlignment.Center
+                };
+                button.Resources["ButtonBackgroundPointerOver"] = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 65, 65, 65));
+                button.Resources["ButtonBorderBrushPointerOver"] = button.BorderBrush;
+                button.Resources["ButtonBackgroundPressed"] = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 16, 16, 16));
+                button.Resources["ButtonBorderBrushPressed"] = button.BorderBrush;
+                ToolTipService.SetToolTip(button, label);
+                Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(button, label);
+                button.Click += async (_, _) =>
+                {
+                    index = (index + direction + choices.Length) % choices.Length;
+                    product.Picture = null;
+                    photo.Text = "Нет фото";
+                    photoLink.Text = product.Photo = choices[index];
+                    await RefreshPhotoPreview();
+                };
+                photoTile.Children.Add(button);
+            }
+            AddPhotoArrow(-1, "\uE76B", "Предыдущее фото", HorizontalAlignment.Left);
+            AddPhotoArrow(1, "\uE76C", "Следующее фото", HorizontalAlignment.Right);
         }
         photoLink.LostFocus += async (_, _) => await RefreshPhotoPreview();
         transparentWhite.Checked += async (_, _) => await RefreshPhotoPreview();

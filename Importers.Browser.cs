@@ -135,6 +135,7 @@ internal static partial class Importers
         result.Specifications = First(initial.Specifications, rendered.Specifications);
         result.Price = First(initial.Price, rendered.Price);
         result.Photo = First(initial.Photo, rendered.Photo);
+        result.Photos = initial.Photos.Concat(rendered.Photos).Distinct(StringComparer.Ordinal).ToArray();
         return result;
     }
 }
